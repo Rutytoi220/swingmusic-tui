@@ -28,8 +28,11 @@ First time you open it, just put in your Swing Music URL, username, and password
 
 ### Main keys
 
-- `j` / `k` — move down / up (`g` / `G` for top / bottom)
-- `h` / `l` or `Enter` — go back / open or play
+- `j` / `k` — move down / up (`gg` / `G` for top / bottom)
+- `D` / `U` (`Ctrl+d` / `Ctrl+u`) — half-page down / up (`Ctrl+f` / `Ctrl+b` full page, `Ctrl+e` / `Ctrl+y` scroll 1 line)
+- `H` / `M` — jump to top / middle of visible screen
+- `h` / `l` or `Enter` — go back / open or play (`Ctrl+o` / `Backspace` jump back)
+- `Ctrl+h` / `Ctrl+l` / `Ctrl+w w` (or `Tab`) — switch between sidebar and track list
 - `1`–`6` — Home, Favorites, Albums, Artists, Playlists, Queue
 - `/` — search whatever tab you're in
 - `s` / `S` — sort / reverse sort
@@ -41,7 +44,125 @@ First time you open it, just put in your Swing Music URL, username, and password
 - `a` / `f` — add to queue / favorite
 - `A` / `R` — go to album / go to artist
 - `v` — switch artist tabs (Songs / Albums / Singles)
+- `P` — push the queue to the configured Navidrome (Subsonic bridge)
+- `Ctrl+p` — pull the queue from Navidrome (replaces the local queue)
 - `?` — help, `q` — quit
+
+## MPRIS2 (KDE Connect / playerctl)
+
+The TUI exports an MPRIS2 D-Bus service on the session bus:
+
+- Object path: `/org/mpris/MediaPlayer2`
+- Root interface: `org.mpris.MediaPlayer2` (Raise / Quit + discovery properties)
+- Player interface: `org.mpris.MediaPlayer2.Player`
+
+Supported properties: `Metadata` (title, artist, album, artUrl, length, track id),
+`PlaybackStatus`, `Position` (microseconds), `Volume`, `Rate`, `LoopStatus`,
+`Shuffle`, `MinimumRate`, `MaximumRate`, `CanPlay`, `CanPause`, `CanSeek`,
+`CanGoNext`, `CanGoPrevious`, `CanControl`.
+
+Supported methods: `Play`, `PlayPause`, `Pause`, `Next`, `Previous`, `Stop`,
+`Seek` (microsecond offset), `SetPosition` (track id + microsecond position),
+`OpenUri` (accepted, not used).
+
+Verify with `playerctl` (needs the `playerctl` package):
+
+```bash
+# read metadata, status and position
+playerctl metadata
+playerctl status
+playerctl position
+
+# control playback
+playerctl play
+playerctl pause
+playerctl next
+playerctl previous
+playerctl position 5        # seek to the position at 5 s (use 5+ / 5- to skip)
+playerctl volume 0.5        # set volume to 50%
+playerctl loop Track        # set loop status
+playerctl shuffle On        # enable shuffle
+```
+
+Or with `busctl`:
+
+```bash
+busctl --address=$DBUS_SESSION_BUS_ADDRESS get-property \
+  org.mpris.MediaPlayer2.swingmusic-tui /org/mpris/MediaPlayer2 \
+  org.mpris.MediaPlayer2.Player PlaybackStatus
+busctl --address=$DBUS_SESSION_BUS_ADDRESS introspect \
+  org.mpris.MediaPlayer2.swingmusic-tui /org/mpris/MediaPlayer2
+```
+
+Any MPRIS client (KDE Connect on Android, `dbus-send`, `gdbus`, …) can call
+the standard interfaces at object path `/org/mpris/MediaPlayer2`:
+`org.mpris.MediaPlayer2` (root) and `org.mpris.MediaPlayer2.Player`
+(playback control).
+
+The service requests a unique bus name beginning with
+`org.mpris.MediaPlayer2` (by default
+`org.mpris.MediaPlayer2.swingmusic-tui`), as required by the MPRIS
+specification. If that name is taken, a name with the PID appended is
+used.
+
+## Navidrome / Swing Music queue bridge
+
+The TUI can push its local queue to a Navidrome instance (which exposes the
+OpenSubsonic API under `/rest`) and pull the queue from Navidrome. Tracks are
+matched by normalized relative file path first (Swing Music stores
+`/music/...` paths, Navidrome stores paths relative to the music folder),
+with a fallback of (artist, title, duration within ±2 s).
+
+Configuration (optional; the bridge is enabled as soon as one of the
+sections has a `url`):
+
+```json
+{
+  "navidrome": {
+    "url": "http://100.100.33.5:4533",
+    "username": "navidrome",
+    "password": "your-password"
+  }
+}
+```
+
+`[subsonic]` is accepted as an alias for `[navidrome]`. Auth uses either
+`username` + `password` (login) or `token` (+ optional `salt`).
+
+Options:
+
+- `url` — Subsonic/Navidrome base URL (the `/rest` suffix is added if missing)
+- `username` / `password` (or `token` / `salt`)
+- `auto_sync_on_pause` — push the queue to Navidrome when playback is paused
+- `auto_pull_on_start` — pull the Navidrome queue when the TUI starts
+
+Keybindings:
+
+- `P` — push the current queue to Navidrome (`savePlayQueue.view`)
+- `Ctrl+p` — pull the Navidrome queue (replaces the local queue and seeks
+  to the Navidrome position)
+
+Track ID resolution (push): for each queued Swing Music track, look up the
+Navidrome track id by relative file path; if that fails, fall back to
+(artist, title, duration ±2 s) via `search.view`. Pull resolves the
+Navidrome ids back to Swing Music tracks (by path, then artist/title/
+duration), replaces the local queue, and seeks to the pulled position.
+
+A ready-to-copy example (with placeholder credentials) is in
+[`example-config.json`](example-config.json).
+
+## Configuration
+
+Config lives in `~/.config/swingmusic-tui/config.json`. See
+[`example-config.json`](example-config.json) for a template.
+
+## Tests
+
+```bash
+PYTHONPATH=src python -m unittest discover -s tests
+```
+
+Requires `httpx` (and `dbus_next` for the MPRIS tests).
 
 ## License
 

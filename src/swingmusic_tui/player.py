@@ -501,6 +501,25 @@ class AudioPlayer:
                 self.position = target
             self._notify()
 
+    def set_position(self, seconds: float) -> None:
+        """Seek to an absolute position (seconds) on the current track."""
+        with self._lock:
+            if self.current_track is None:
+                return
+            target = max(0.0, min(float(seconds), self.duration if self.duration > 0 else float(seconds)))
+            if self._backend == "mpv":
+                try:
+                    self._mpv_cmd(["seek", f"{target}", "absolute"])
+                except Exception:
+                    pass
+            elif self._backend == "cvlc":
+                try:
+                    self._vlc_cmd(f"seek {int(target)}")
+                except Exception:
+                    pass
+            self.position = target
+            self._notify()
+
     def set_volume(self, vol: int) -> None:
         with self._lock:
             self.volume = max(0, min(100, vol))

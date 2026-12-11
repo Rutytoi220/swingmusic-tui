@@ -4,13 +4,51 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
 
 CONFIG_DIR = Path.home() / ".config" / "swingmusic-tui"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 SESSION_FILE = CONFIG_DIR / "session.json"
+
+
+@dataclass
+class SubsonicConfig:
+    """Subsonic-compatible server (e.g. Navidrome) used for the play queue bridge."""
+
+    url: str = ""
+    username: str = ""
+    password: str = ""
+    token: str = ""
+    salt: str = ""
+    auto_sync_on_pause: bool = False
+    auto_pull_on_start: bool = False
+
+
+@dataclass
+class NavidromeConfig:
+    """Navidrome-specific settings (alias of the Subsonic section for clarity)."""
+
+    url: str = ""
+    username: str = ""
+    password: str = ""
+    token: str = ""
+    salt: str = ""
+    auto_sync_on_pause: bool = False
+    auto_pull_on_start: bool = False
+
+
+def _coerce_section(name: str, value: Any) -> Any:
+    """Turn a raw dict from the JSON config into the matching dataclass."""
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        if name == "subsonic":
+            return SubsonicConfig(**{k: v for k, v in value.items() if k in SubsonicConfig.__dataclass_fields__})
+        if name == "navidrome":
+            return NavidromeConfig(**{k: v for k, v in value.items() if k in NavidromeConfig.__dataclass_fields__})
+    return value
 
 
 @dataclass
@@ -24,6 +62,8 @@ class AppConfig:
     shuffle: bool = False
     repeat: str = "off"  # off, all, one
     quality: str = "original"
+    subsonic: SubsonicConfig | None = None
+    navidrome: NavidromeConfig | None = None
 
     @classmethod
     def load(cls) -> "AppConfig":
@@ -31,6 +71,9 @@ class AppConfig:
             if CONFIG_FILE.exists():
                 raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
                 valid = {k: v for k, v in raw.items() if k in cls.__dataclass_fields__}
+                for key in ("subsonic", "navidrome"):
+                    if key in valid:
+                        valid[key] = _coerce_section(key, valid[key])
                 return cls(**valid)
         except Exception:
             pass
@@ -38,7 +81,15 @@ class AppConfig:
 
     def save(self) -> None:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        CONFIG_FILE.write_text(json.dumps(asdict(self), indent=2) + "\n", encoding="utf-8")
+        payload: dict[str, Any] = {}
+        for f in fields(self):
+            v = getattr(self, f.name)
+            if f.name in ("subsonic", "navidrome"):
+                if v is not None:
+                    payload[f.name] = asdict(v)
+            else:
+                payload[f.name] = v
+        CONFIG_FILE.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
         try:
             CONFIG_FILE.chmod(0o600)
         except OSError:
