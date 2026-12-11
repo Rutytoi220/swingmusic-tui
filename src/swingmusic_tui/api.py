@@ -447,6 +447,35 @@ class SwingMusicAPI:
                 pass
         return b""
 
+    def get_lyrics(self, track: Track) -> tuple[bool, list[tuple[int, str]]]:
+        """Fetch lyrics for a track.
+
+        Returns (synced, lines) where lines are (time_ms, text) pairs; for
+        unsynced lyrics the time is 0. Empty list when nothing was found.
+        """
+        payload = {"trackhash": track.trackhash, "filepath": track.filepath}
+        r = self._client.post(self._url("/lyrics"), json=payload)
+        r.raise_for_status()
+        data = r.json() or {}
+        if data.get("error"):
+            return False, []
+        raw = data.get("lyrics")
+        if isinstance(raw, list):
+            lines: list[tuple[int, str]] = []
+            for item in raw:
+                if isinstance(item, dict):
+                    try:
+                        ts = int(float(item.get("time") or 0))
+                    except (TypeError, ValueError):
+                        ts = 0
+                    lines.append((ts, str(item.get("text") or "")))
+                else:
+                    lines.append((0, str(item)))
+            return bool(data.get("synced")), lines
+        if isinstance(raw, str) and raw.strip():
+            return False, [(0, line) for line in raw.splitlines()]
+        return False, []
+
     def get_artist_tracks(self, artisthash: str) -> list[Track]:
         r = self._client.get(self._url(f"/artist/{artisthash}?tracklimit=200&albumlimit=0"))
         r.raise_for_status()

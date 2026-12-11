@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import datetime
 import io
 import os
 import time
+import zlib
 from typing import Any
 
 from rich.text import Text
@@ -90,6 +92,95 @@ def render_cover_art(img_bytes: bytes, cols: int = 16, rows: int = 8) -> Text:
         return out
     except Exception:
         return Text("")
+
+
+# --- kitty graphics ---------------------------------------------------------
+
+# Placeholder character used by the kitty graphics protocol (Unicode placeholders).
+KITTY_PLACEHOLDER_CELL = "\U0010EEEE"
+
+# Combining diacritics that encode row/column numbers, from kitty's
+# rowcolumn-diacritics.txt (first 32 entries; covers every cover size we draw).
+_KITTY_ROWCOL_DIACRITICS = (
+    0x0305, 0x030D, 0x030E, 0x0310, 0x0312, 0x033D, 0x033E, 0x033F,
+    0x0346, 0x034A, 0x034B, 0x034C, 0x0350, 0x0351, 0x0352, 0x0357,
+    0x035B, 0x0363, 0x0364, 0x0365, 0x0366, 0x0367, 0x0368, 0x0369,
+    0x036A, 0x036B, 0x036C, 0x036D, 0x036E, 0x036F, 0x0483, 0x0484,
+)
+
+
+def kitty_graphics_enabled() -> bool:
+    """Whether cover art should use kitty's image protocol instead of half-blocks.
+
+    Set SWINGMUSIC_TUI_IMAGES=kitty (or =blocks) to force either renderer.
+    """
+    pref = os.environ.get("SWINGMUSIC_TUI_IMAGES", "").strip().lower()
+    if pref in {"kitty", "graphics", "on", "1", "true"}:
+        return True
+    if pref in {"blocks", "block", "halfblock", "halfblocks", "off", "0", "false", "none"}:
+        return False
+    if os.environ.get("KITTY_WINDOW_ID"):
+        return True
+    return "kitty" in os.environ.get("TERM", "").lower() or os.environ.get("TERM_PROGRAM", "").lower() == "kitty"
+
+
+def _kitty_png(img_bytes: bytes, size: int = 512) -> bytes:
+    """Center-crop to a square and re-encode as PNG for the graphics protocol."""
+    from PIL import Image
+
+    im = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+    w, h = im.size
+    side = min(w, h)
+    left = (w - side) // 2
+    top = (h - side) // 2
+    im = im.crop((left, top, left + side, top + side))
+    im = im.resize((size, size), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    im.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+def kitty_image_payload(img_bytes: bytes, image_id: int, cols: int, rows: int) -> str:
+    """Escape sequence that uploads a cover and creates a virtual placement for it."""
+    if not img_bytes or not (0 < image_id <= 0xFFFFFF) or cols <= 0 or rows <= 0:
+        return ""
+    try:
+        data = base64.standard_b64encode(_kitty_png(img_bytes)).decode("ascii")
+    except Exception:
+        return ""
+    keys = f"a=T,f=100,q=2,U=1,i={image_id},c={cols},r={rows}"
+    chunks = [data[i : i + 4096] for i in range(0, len(data), 4096)] or [""]
+    out: list[str] = []
+    for idx, chunk in enumerate(chunks):
+        more = ",m=1" if idx < len(chunks) - 1 else ""
+        head = keys if idx == 0 else ""
+        out.append(f"\x1b_G{head}{more};{chunk}\x1b\\")
+    return "".join(out)
+
+
+def kitty_delete_payload(image_id: int) -> str:
+    """Escape sequence that frees an uploaded image from the terminal's memory."""
+    return f"\x1b_Ga=d,d=i,i={image_id},q=2\x1b\\"
+
+
+def kitty_placeholder(image_id: int, cols: int, rows: int) -> Text:
+    """A grid of Unicode placeholder cells that kitty replaces with the image."""
+    style = f"#{image_id:06x}"
+    text = Text()
+    for row in range(rows):
+        text.append(
+            "".join(
+                KITTY_PLACEHOLDER_CELL
+                + chr(_KITTY_ROWCOL_DIACRITICS[row % len(_KITTY_ROWCOL_DIACRITICS)])
+                + chr(_KITTY_ROWCOL_DIACRITICS[col % len(_KITTY_ROWCOL_DIACRITICS)])
+                + chr(_KITTY_ROWCOL_DIACRITICS[0])
+                for col in range(cols)
+            ),
+            style=style,
+        )
+        if row < rows - 1:
+            text.append("\n")
+    return text
 
 
 def make_progress_bar(pos: float, dur: float, width: int = 28) -> str:
@@ -350,7 +441,8 @@ class HelpModal(ModalScreen[None]):
         "  gg / G             Jump to top / bottom\n"
         "  H / M              Jump to top / middle of visible screen\n"
         "  h / l              Go back (or sidebar) / Open or Play\n"
-        "  ^h / ^l / ^w w     Switch Sidebar ↔ Track list (also Tab)\n"
+        "  ^h / ^w w          Switch Sidebar ↔ Track list (also Tab)\n"
+        "  ^l                 Toggle lyrics for the current track\n"
         "  ^o / Backspace     Jump back in navigation history\n"
         "  Enter              Open album/artist/playlist or Play track\n"
         "  1 – 6              Home / Favorites / Albums / Artists / Playlists / Queue\n\n"
@@ -407,6 +499,165 @@ class HelpModal(ModalScreen[None]):
         elif event.key == "G":
             event.stop()
             sc.scroll_end(animate=False)
+        elif event.key in ("D", "ctrl+d"):
+            event.stop()
+            sc.scroll_relative(y=max(1, sc.size.height // 2), animate=False)
+        elif event.key in ("U", "ctrl+u"):
+            event.stop()
+            sc.scroll_relative(y=-max(1, sc.size.height // 2), animate=False)
+        elif event.key == "ctrl+f":
+            event.stop()
+            sc.scroll_page_down(animate=False)
+        elif event.key == "ctrl+b":
+            event.stop()
+            sc.scroll_page_up(animate=False)
+
+
+class LyricsModal(ModalScreen[None]):
+    """Lyrics for the current track, opened/closed with Ctrl+L."""
+
+    CSS = """
+    LyricsModal {
+        align: center middle;
+        background: rgba(8, 9, 14, 0.86);
+    }
+    #lyrics-box {
+        width: 86;
+        max-width: 96%;
+        height: 88%;
+        padding: 1 2;
+        background: #12141c;
+        border: round #5c7cfa;
+    }
+    #lyrics-head {
+        color: #8c52ff;
+        text-style: bold;
+    }
+    #lyrics-meta {
+        color: #858ba3;
+    }
+    #lyrics-scroll {
+        height: 1fr;
+        margin-top: 1;
+        background: #12141c;
+    }
+    #lyrics-body {
+        color: #eef0f7;
+        width: 1fr;
+    }
+    #lyrics-hint {
+        color: #6c7390;
+        margin-top: 1;
+    }
+    """
+
+    def __init__(self, api: SwingMusicAPI, track: Track, player: AudioPlayer) -> None:
+        super().__init__()
+        self.api = api
+        self.track = track
+        self.player = player
+        self._lines: list[tuple[int, str]] = []
+        self._synced = False
+        self._current = -1
+        self._timer = None
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="lyrics-box"):
+            yield Static(f"♫  {self.track.title}  [dim]— {self.track.artists}[/]", id="lyrics-head")
+            yield Static("Loading lyrics…", id="lyrics-meta")
+            with VerticalScroll(id="lyrics-scroll"):
+                yield Static("", id="lyrics-body")
+            yield Static("Ctrl+L / Esc: close   j/k: scroll   g / G: top / bottom", id="lyrics-hint")
+
+    def on_mount(self) -> None:
+        self.query_one("#lyrics-scroll", VerticalScroll).focus()
+        self._load_lyrics()
+
+    def on_unmount(self) -> None:
+        if self._timer is not None:
+            self._timer.stop()
+            self._timer = None
+
+    @work(thread=True)
+    def _load_lyrics(self) -> None:
+        try:
+            synced, lines = self.api.get_lyrics(self.track)
+        except Exception as exc:
+            self.app.call_from_thread(self._show_lyrics, False, [], str(exc))
+            return
+        self.app.call_from_thread(self._show_lyrics, synced, lines, "")
+
+    def _show_lyrics(self, synced: bool, lines: list[tuple[int, str]], error: str) -> None:
+        meta = self.query_one("#lyrics-meta", Static)
+        body = self.query_one("#lyrics-body", Static)
+        self._synced = synced
+        self._lines = [(ts, txt.strip()) for ts, txt in lines]
+        if not any(txt for _, txt in self._lines):
+            meta.update("")
+            if error:
+                body.update(f"[#ff6b81]Could not load lyrics: {error}[/]")
+            else:
+                body.update("[dim]No lyrics found for this track.[/]")
+            return
+        meta.update("Synced lyrics • follows playback" if synced else "Plain lyrics")
+        self._draw(force=True)
+        if synced:
+            self._timer = self.set_interval(0.5, self._draw)
+
+    def _draw(self, force: bool = False) -> None:
+        if not self._lines:
+            return
+        pos_ms = int(max(0.0, self.player.position) * 1000)
+        current = -1
+        if self._synced:
+            for i, (ts, _) in enumerate(self._lines):
+                if ts <= pos_ms:
+                    current = i
+                else:
+                    break
+        changed = current != self._current
+        if not force and not changed:
+            return
+        self._current = current
+
+        text = Text()
+        for i, (_, line) in enumerate(self._lines):
+            if self._synced and i == current:
+                text.append((line or "♪") + "\n", style="bold #8c52ff")
+            elif self._synced:
+                text.append((line or " ") + "\n", style="#c9cde0")
+            else:
+                text.append((line or " ") + "\n", style="#eef0f7")
+        self.query_one("#lyrics-body", Static).update(text)
+
+        if self._synced and changed and current >= 0:
+            sc = self.query_one("#lyrics-scroll", VerticalScroll)
+            sc.scroll_to(y=max(0, current - sc.size.height // 3), animate=False)
+
+    def _close(self) -> None:
+        if self._timer is not None:
+            self._timer.stop()
+            self._timer = None
+        self.dismiss(None)
+
+    def on_key(self, event: events.Key) -> None:
+        if event.key in ("ctrl+l", "escape", "q"):
+            event.stop()
+            self._close()
+            return
+        sc = self.query_one("#lyrics-scroll", VerticalScroll)
+        if event.key == "j":
+            event.stop()
+            sc.scroll_down(animate=False)
+        elif event.key == "k":
+            event.stop()
+            sc.scroll_up(animate=False)
+        elif event.key == "G":
+            event.stop()
+            sc.scroll_end(animate=False)
+        elif event.key == "g":
+            event.stop()
+            sc.scroll_home(animate=False)
         elif event.key in ("D", "ctrl+d"):
             event.stop()
             sc.scroll_relative(y=max(1, sc.size.height // 2), animate=False)
@@ -813,6 +1064,9 @@ class SwingMusicApp(App):
         self.artist_sort_mode: str = "popularity"
         self.artist_cache: dict[str, ArtistPage] = {}
         self.cover_cache: dict[str, bytes] = {}
+        self.kitty_images: bool = kitty_graphics_enabled()
+        self._kitty_sent: dict[tuple[str, int, int], int] = {}
+        self._kitty_order: list[tuple[str, int, int]] = []
         self._qnp_cover_key: str = ""
         self._pending_key: str = ""
         self._pending_key_time: float = 0.0
@@ -909,6 +1163,44 @@ class SwingMusicApp(App):
         if self.current_view == "queue" and not self.subview_stack:
             self._update_queue_now_playing()
 
+    def _terminal_write(self, data: str) -> None:
+        """Write raw escape sequences (kitty image data) to the terminal."""
+        driver = getattr(self, "_driver", None)
+        if driver is None:
+            return
+        try:
+            driver.write(data)
+        except Exception:
+            pass
+
+    def _cover_text(self, ckey: str, img_bytes: bytes, cols: int, rows: int) -> Text | None:
+        """Return a cover renderable: kitty image when supported, else half-blocks."""
+        if self.kitty_images:
+            text = self._kitty_cover(ckey, img_bytes, cols, rows)
+            if text is not None:
+                return text
+        art = render_cover_art(img_bytes, cols=cols, rows=rows)
+        return art if art.plain else None
+
+    def _kitty_cover(self, ckey: str, img_bytes: bytes, cols: int, rows: int) -> Text | None:
+        """Send the image to kitty (once) and return a placeholder grid."""
+        key = (ckey, cols, rows)
+        image_id = self._kitty_sent.get(key)
+        if image_id is None:
+            image_id = zlib.crc32(f"{ckey}:{cols}x{rows}".encode()) & 0xFFFFFF or 1
+            payload = kitty_image_payload(img_bytes, image_id, cols, rows)
+            if not payload:
+                return None
+            self._terminal_write(payload)
+            self._kitty_sent[key] = image_id
+            self._kitty_order.append(key)
+            while len(self._kitty_order) > 8:
+                old_key = self._kitty_order.pop(0)
+                old_id = self._kitty_sent.pop(old_key, None)
+                if old_id:
+                    self._terminal_write(kitty_delete_payload(old_id))
+        return kitty_placeholder(image_id, cols, rows)
+
     def _update_queue_now_playing(self) -> None:
         t = self.player.current_track
         cover_w = self.query_one("#qnp-cover", Static)
@@ -940,22 +1232,25 @@ class SwingMusicApp(App):
             self._qnp_cover_key = ckey
             cached = self.cover_cache.get(ckey)
             if cached is not None:
-                art = render_cover_art(cached, cols=32, rows=16)
-                cover_w.update(art if art.plain else Text("\n\n\n       ♪\n\n\n", style="bold #5c7cfa"))
+                art = self._cover_text(ckey, cached, 32, 16)
+                cover_w.update(art if art is not None else Text("\n\n\n       ♪\n\n\n", style="bold #5c7cfa"))
             else:
                 cover_w.update(Text("\n\n\n     Loading…\n\n\n", style="dim"))
                 self._fetch_qnp_cover(t, ckey)
+
+    def _show_qnp_cover(self, ckey: str, raw: bytes) -> None:
+        if self._qnp_cover_key != ckey:
+            return
+        art = self._cover_text(ckey, raw, 32, 16)
+        self.query_one("#qnp-cover", Static).update(
+            art if art is not None else Text("\n\n\n       ♪\n\n\n", style="bold #5c7cfa")
+        )
 
     @work(thread=True)
     def _fetch_qnp_cover(self, track: Track, ckey: str) -> None:
         raw = self.api.get_track_cover_bytes(track)
         self.cover_cache[ckey] = raw
-        if self._qnp_cover_key == ckey:
-            art = render_cover_art(raw, cols=32, rows=16)
-            self.call_from_thread(
-                self.query_one("#qnp-cover", Static).update,
-                art if art.plain else Text("\n\n\n       ♪\n\n\n", style="bold #5c7cfa"),
-            )
+        self.call_from_thread(self._show_qnp_cover, ckey, raw)
 
     @work(thread=True)
     def _verify_and_load(self) -> None:
@@ -1230,8 +1525,9 @@ class SwingMusicApp(App):
         header.add_class("visible")
 
         cover = self.query_one("#artist-cover", Static)
-        art_text = render_cover_art(page.image_bytes, cols=16, rows=8)
-        cover.update(art_text if art_text.plain else Text("\n\n   ♪\n", style="bold #8c52ff"))
+        cover_key = f"artist:{page.artist.artisthash or page.image or page.artist.name}"
+        art_text = self._cover_text(cover_key, page.image_bytes, 16, 8)
+        cover.update(art_text if art_text is not None else Text("\n\n   ♪\n", style="bold #8c52ff"))
 
         self.query_one("#artist-name", Static).update(page.artist.name)
         parts = [f"{len(page.tracks)} songs"]
@@ -1441,6 +1737,12 @@ class SwingMusicApp(App):
         return max(1, table.size.height - header_h)
 
     def on_key(self, event: events.Key) -> None:
+        if event.key == "ctrl+l":
+            event.stop()
+            self._pending_key = ""
+            self.action_toggle_lyrics()
+            return
+
         search_bar = self.query_one("#search-bar", Input)
         if search_bar.has_focus:
             self._pending_key = ""
@@ -1487,16 +1789,11 @@ class SwingMusicApp(App):
             self._pending_key_time = now
             return
 
-        # Direct pane focus (<C-h> / <C-l>)
+        # Direct pane focus (<C-h>)
         if event.key == "ctrl+h":
             event.stop()
             self._pending_key = ""
             nav.focus()
-            return
-        if event.key == "ctrl+l":
-            event.stop()
-            self._pending_key = ""
-            table.focus()
             return
 
         if nav.has_focus:
@@ -1867,6 +2164,16 @@ class SwingMusicApp(App):
 
     def action_show_help(self) -> None:
         self.push_screen(HelpModal())
+
+    def action_toggle_lyrics(self) -> None:
+        if isinstance(self.screen, LyricsModal):
+            self.screen.dismiss(None)
+            return
+        track = self.player.current_track
+        if track is None:
+            self._set_status("Nothing playing — start a track to see its lyrics")
+            return
+        self.push_screen(LyricsModal(self.api, track, self.player))
 
     def action_quit_app(self) -> None:
         self._push_navidrome_sync()

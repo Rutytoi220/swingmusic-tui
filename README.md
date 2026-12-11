@@ -32,7 +32,8 @@ First time you open it, just put in your Swing Music URL, username, and password
 - `D` / `U` (`Ctrl+d` / `Ctrl+u`) — half-page down / up (`Ctrl+f` / `Ctrl+b` full page, `Ctrl+e` / `Ctrl+y` scroll 1 line)
 - `H` / `M` — jump to top / middle of visible screen
 - `h` / `l` or `Enter` — go back / open or play (`Ctrl+o` / `Backspace` jump back)
-- `Ctrl+h` / `Ctrl+l` / `Ctrl+w w` (or `Tab`) — switch between sidebar and track list
+- `Ctrl+h` / `Ctrl+w w` (or `Tab`) — switch between sidebar and track list
+- `Ctrl+l` — toggle lyrics for the current track (synced lyrics follow playback)
 - `1`–`6` — Home, Favorites, Albums, Artists, Playlists, Queue
 - `/` — search whatever tab you're in
 - `s` / `S` — sort / reverse sort
@@ -150,6 +151,34 @@ duration), replaces the local queue, and seeks to the pulled position.
 
 A ready-to-copy example (with placeholder credentials) is in
 [`example-config.json`](example-config.json).
+
+## Cover art
+
+Cover art in the Queue tab and on artist pages is drawn with the
+[kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/)
+when the TUI is running inside kitty (detected via `KITTY_WINDOW_ID` /
+`TERM`). Inside kitty, images are sent once and placed with Unicode
+placeholders, so they survive redraws, resizes and scrolling.
+
+In any other terminal (or when kitty support is off) the TUI falls back to
+truecolor half-block art, which works everywhere.
+
+Override detection with an environment variable:
+
+```bash
+SWINGMUSIC_TUI_IMAGES=kitty sw-tui   # force real images
+SWINGMUSIC_TUI_IMAGES=blocks sw-tui  # force half-block art
+```
+
+## Lyrics
+
+`Ctrl+l` toggles a lyrics panel for the current track. Lyrics come from the
+Swing Music server (`POST /lyrics`), so whatever the web client shows is
+what the TUI shows:
+
+- Synced lyrics highlight the current line and auto-scroll as the song plays
+- Unsynced lyrics are shown as plain text
+- `j` / `k`, `g` / `G`, `D` / `U` scroll; `Ctrl+l` or `Esc` closes
 
 ## Configuration
 
