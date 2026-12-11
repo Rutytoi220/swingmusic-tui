@@ -39,13 +39,17 @@ class KittyPlaceholderTests(unittest.TestCase):
 
 
 class KittyPayloadTests(unittest.TestCase):
-    def test_payload_has_upload_keys_and_terminator(self) -> None:
+    def test_payload_uploads_then_places(self) -> None:
         payload = kitty_image_payload(make_png(), image_id=42, cols=8, rows=4)
         self.assertTrue(payload.startswith("\x1b_G"))
         self.assertTrue(payload.endswith("\x1b\\"))
-        head = payload.split(";", 1)[0]
-        for key in ("a=T", "f=100", "q=2", "U=1", "i=42", "c=8", "r=4"):
+        commands = payload.split("\x1b_G")[1:]
+        head = commands[0].split(";", 1)[0]
+        for key in ("i=42", "m=0", "f=100", "q=2"):
             self.assertIn(key, head)
+        placement = commands[-1].split(";", 1)[0]
+        for key in ("a=p", "i=42", "c=8", "r=4", "U=1"):
+            self.assertIn(key, placement)
 
     def test_payload_is_chunked(self) -> None:
         # Random noise compresses poorly, forcing multiple 4096-byte chunks.
@@ -66,9 +70,13 @@ class KittyPayloadTests(unittest.TestCase):
 
     def test_png_payload_for_video_frames(self) -> None:
         payload = kitty_png_payload(make_png(), image_id=0xE0FF01, cols=64, rows=18)
-        head = payload.split(";", 1)[0]
-        for key in ("a=T", "f=100", "q=2", "U=1", f"i={0xE0FF01}", "c=64", "r=18"):
+        commands = payload.split("\x1b_G")[1:]
+        head = commands[0].split(";", 1)[0]
+        for key in (f"i={0xE0FF01}", "f=100", "q=2"):
             self.assertIn(key, head)
+        placement = commands[-1].split(";", 1)[0]
+        for key in ("a=p", f"i={0xE0FF01}", "c=64", "r=18", "U=1"):
+            self.assertIn(key, placement)
         self.assertEqual(kitty_png_payload(b"", 1, 4, 2), "")
         self.assertEqual(kitty_png_payload(make_png(), 0xFFFFFF + 1, 4, 2), "")
 

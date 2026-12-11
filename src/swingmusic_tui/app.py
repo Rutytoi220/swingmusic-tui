@@ -14,6 +14,7 @@ from textual import events, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Container, Horizontal, Vertical, VerticalScroll
+from textual.coordinate import Coordinate
 from textual.screen import ModalScreen
 from textual.widgets import Button, DataTable, Input, Label, ListItem, ListView, Static
 
@@ -994,6 +995,8 @@ class SwingMusicApp(App):
         self._kitty_order: list[tuple[str, int, int]] = []
         self._qnp_cover_key: str = ""
         self._queue_marker_index: int = -2
+        self._list_marker_row: int = -1
+        self._row_numbers: dict[int, str] = {}
         self._pending_key: str = ""
         self._pending_key_time: float = 0.0
         self._last_pushed_trackhash: str = ""
@@ -1088,6 +1091,8 @@ class SwingMusicApp(App):
 
         if self.current_view == "queue" and not self.subview_stack:
             self._update_queue_now_playing()
+        else:
+            self._update_list_marker()
 
     def _terminal_write(self, data: str) -> None:
         """Write raw escape sequences (kitty image data) to the terminal."""
@@ -1157,9 +1162,12 @@ class SwingMusicApp(App):
 
         fav = " [#ff6b81]♥[/]" if t.is_favorite else ""
         icon = "[#51cf66]▶[/]" if self.player.is_playing else "[#fcc419]⏸[/]"
-        title_w.update(f"{icon}  [b]{t.title}[/]{fav}")
-        artist_w.update(t.artists)
-        album_w.update(t.album)
+        title = t.title[:30] + ("…" if len(t.title) > 30 else "")
+        artist = t.artists[:34] + ("…" if len(t.artists) > 34 else "")
+        album = t.album[:34] + ("…" if len(t.album) > 34 else "")
+        title_w.update(f"{icon}  [b]{title}[/]{fav}")
+        artist_w.update(artist)
+        album_w.update(album)
         bar = make_progress_bar(self.player.position, self.player.duration, width=22)
         prog_w.update(f"[b]{fmt_time(self.player.position)}[/]  [#5c7cfa]{bar}[/]  [dim]{fmt_time(self.player.duration)}[/]")
 
@@ -1168,16 +1176,20 @@ class SwingMusicApp(App):
             self._qnp_cover_key = ckey
             cached = self.cover_cache.get(ckey)
             if cached is not None:
-                art = self._cover_text(ckey, cached, 32, 16)
+                art = self._cover_text(ckey, cached, *self._qnp_cover_size())
                 cover_w.update(art if art is not None else Text("\n\n\n       ♪\n\n\n", style="bold #5c7cfa"))
             else:
                 cover_w.update(Text("\n\n\n     Loading…\n\n\n", style="dim"))
                 self._fetch_qnp_cover(t, ckey)
 
+    def _qnp_cover_size(self) -> tuple[int, int]:
+        rows = 12 if self.size.height >= 34 else 10
+        return rows * 2, rows
+
     def _show_qnp_cover(self, ckey: str, raw: bytes) -> None:
         if self._qnp_cover_key != ckey:
             return
-        art = self._cover_text(ckey, raw, 32, 16)
+        art = self._cover_text(ckey, raw, *self._qnp_cover_size())
         self.query_one("#qnp-cover", Static).update(
             art if art is not None else Text("\n\n\n       ♪\n\n\n", style="bold #5c7cfa")
         )
@@ -1231,6 +1243,42 @@ class SwingMusicApp(App):
 
     def _set_status(self, msg: str) -> None:
         self.query_one("#status-line", Static).update(msg)
+
+    def _is_current_track(self, track: Track) -> bool:
+        current = self.player.current_track
+        if current is None:
+            return False
+        if track.trackhash and current.trackhash:
+            return track.trackhash == current.trackhash
+        return track.title == current.title and track.artists == current.artists
+
+    def _track_marker(self, track: Track, position: int) -> Text | str:
+        if self._is_current_track(track):
+            return Text("▶", style="bold #51cf66")
+        return str(position)
+
+    def _update_list_marker(self) -> None:
+        """Move the ▶ marker when playback moves to another track in this list."""
+        if not self.rows_meta:
+            return
+        new_row = -1
+        for row, (kind, obj) in enumerate(self.rows_meta):
+            if kind == "track" and isinstance(obj, Track) and self._is_current_track(obj):
+                new_row = row
+                break
+        if new_row == self._list_marker_row:
+            return
+        table = self.query_one("#content-table", DataTable)
+        try:
+            if 0 <= self._list_marker_row < len(self.rows_meta):
+                number = self._row_numbers.get(self._list_marker_row)
+                if number is not None:
+                    table.update_cell_at(Coordinate(self._list_marker_row, 0), number)
+            if new_row >= 0:
+                table.update_cell_at(Coordinate(new_row, 0), Text("▶", style="bold #51cf66"))
+        except Exception:
+            return
+        self._list_marker_row = new_row
 
     def _in_artist_view(self) -> bool:
         return bool(self.subview_stack and self.subview_stack[-1][0] == "artist")
@@ -1397,6 +1445,8 @@ class SwingMusicApp(App):
         self.rows_meta.clear()
         self.current_tracks.clear()
         self.playback_context.clear()
+        self._list_marker_row = -1
+        self._row_numbers.clear()
         return table
 
     def _render_folder(self, res) -> None:
@@ -1417,8 +1467,11 @@ class SwingMusicApp(App):
         self.playback_context = list(res.tracks)
         for i, t in enumerate(res.tracks, start=1):
             fav = "♥" if t.is_favorite else ""
-            table.add_row(str(i), t.title, t.artists, t.album, fmt_time(t.duration), fav)
+            table.add_row(self._track_marker(t, i), t.title, t.artists, t.album, fmt_time(t.duration), fav)
             self.rows_meta.append(("track", t))
+            self._row_numbers[table.row_count - 1] = str(i)
+            if self._is_current_track(t):
+                self._list_marker_row = table.row_count - 1
 
         self._set_status(f"{len(res.folders)} folders, {len(res.tracks)} tracks  •  j/k: Move  l/Enter: Open/Play  h: Up  s: Sort")
 
@@ -1438,8 +1491,11 @@ class SwingMusicApp(App):
         self.playback_context = list(playback_tracks) if playback_tracks is not None else list(tracks)
         for i, t in enumerate(tracks, start=1):
             fav = "♥" if t.is_favorite else ""
-            table.add_row(str(i), t.title, t.artists, t.album, fmt_time(t.duration), fav)
+            table.add_row(self._track_marker(t, i), t.title, t.artists, t.album, fmt_time(t.duration), fav)
             self.rows_meta.append(("track", t))
+            self._row_numbers[table.row_count - 1] = str(i)
+            if self._is_current_track(t):
+                self._list_marker_row = table.row_count - 1
         self._set_status(f"{len(tracks)} tracks  •  Enter/l: Play  a: Queue  f: Favorite  s: Sort  /: Search")
 
     def _sort_albums_list(self, albums: list[Album], mode: str) -> list[Album]:
@@ -1508,8 +1564,11 @@ class SwingMusicApp(App):
             self.playback_context = list(full_tracks)
             for i, t in enumerate(tracks, start=1):
                 fav = "♥" if t.is_favorite else ""
-                table.add_row(str(i), t.title, t.album, fmt_year(t.date), fmt_time(t.duration), fav)
+                table.add_row(self._track_marker(t, i), t.title, t.album, fmt_year(t.date), fmt_time(t.duration), fav)
                 self.rows_meta.append(("track", t))
+                self._row_numbers[table.row_count - 1] = str(i)
+                if self._is_current_track(t):
+                    self._list_marker_row = table.row_count - 1
             self._set_status(f"{len(tracks)} songs  •  v: Switch tab  s: Sort  Enter/l: Play  a: Queue  f: Fav  /: Filter")
         else:
             is_singles = self.artist_tab == "singles"

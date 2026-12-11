@@ -50,6 +50,9 @@ First time you open it, just put in your Swing Music URL, username, and password
 - `Ctrl+p` — pull the queue from Navidrome (replaces the local queue)
 - `?` — help, `q` — quit
 
+The track that is currently playing is marked with a green `▶` in every
+track list (Favorites, albums, playlists, artist songs, search results).
+
 ## MPRIS2 (KDE Connect / playerctl)
 
 The TUI exports an MPRIS2 D-Bus service on the session bus:
