@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import io
 import os
+import time
 from typing import Any
 
 from rich.text import Text
@@ -30,6 +31,7 @@ from .api import (
 from .config import AppConfig
 from .mpris import MPRISService
 from .player import AudioPlayer
+from .subsonic import NavidromeBridge, SubsonicClient
 
 
 def fmt_time(seconds: float | int) -> str:
@@ -241,6 +243,7 @@ class SortModal(ModalScreen[str | None]):
     def __init__(self, current_mode: str) -> None:
         super().__init__()
         self._current_mode = current_mode
+        self._pending_g_time: float = 0.0
 
     def compose(self) -> ComposeResult:
         with Vertical(id="sort-box"):
@@ -266,6 +269,18 @@ class SortModal(ModalScreen[str | None]):
 
     def on_key(self, event: events.Key) -> None:
         lv = self.query_one("#sort-list", ListView)
+        now = time.monotonic()
+        if event.key == "g":
+            event.stop()
+            if now - self._pending_g_time <= 0.7:
+                self._pending_g_time = 0.0
+                if len(lv.children) > 0:
+                    lv.index = 0
+            else:
+                self._pending_g_time = now
+            return
+        self._pending_g_time = 0.0
+
         if event.key in ("escape", "q", "h"):
             event.stop()
             self.dismiss(None)
@@ -275,6 +290,20 @@ class SortModal(ModalScreen[str | None]):
         elif event.key == "k":
             event.stop()
             lv.action_cursor_up()
+        elif event.key == "G":
+            event.stop()
+            if len(lv.children) > 0:
+                lv.index = len(lv.children) - 1
+        elif event.key in ("D", "ctrl+d"):
+            event.stop()
+            if len(lv.children) > 0:
+                cur = lv.index or 0
+                lv.index = min(len(lv.children) - 1, cur + max(1, len(lv.children) // 2))
+        elif event.key in ("U", "ctrl+u"):
+            event.stop()
+            if len(lv.children) > 0:
+                cur = lv.index or 0
+                lv.index = max(0, cur - max(1, len(lv.children) // 2))
         elif event.key == "l":
             event.stop()
             lv.action_select_cursor()
@@ -313,37 +342,59 @@ class HelpModal(ModalScreen[None]):
 
     HELP_BODY = (
         "[b #8c52ff]♫  Swing Music TUI — Keybindings[/]\n\n"
-        "[b]Navigation[/]\n"
-        "  j / k         Move cursor down / up\n"
-        "  g / G         Jump to top / bottom\n"
-        "  h / l         Focus sidebar / Open item (or go back)\n"
-        "  Tab           Toggle Sidebar ↔ Track list\n"
-        "  Enter         Open album/artist/playlist or Play track\n"
-        "  1 – 6         Home / Favorites / Albums / Artists / Playlists / Queue\n\n"
+        "[b]Navigation (Neovim)[/]\n"
+        "  j / k              Move cursor down / up\n"
+        "  D / U  or  ^d / ^u Half-page down / up\n"
+        "  ^f / ^b            Full-page down / up\n"
+        "  ^e / ^y            Scroll viewport down / up 1 line\n"
+        "  gg / G             Jump to top / bottom\n"
+        "  H / M              Jump to top / middle of visible screen\n"
+        "  h / l              Go back (or sidebar) / Open or Play\n"
+        "  ^h / ^l / ^w w     Switch Sidebar ↔ Track list (also Tab)\n"
+        "  ^o / Backspace     Jump back in navigation history\n"
+        "  Enter              Open album/artist/playlist or Play track\n"
+        "  1 – 6              Home / Favorites / Albums / Artists / Playlists / Queue\n\n"
         "[b]Sorting & Search[/]\n"
-        "  s / S         Open Sort Picker / Flip sort direction\n"
-        "  v / V         Switch Artist tabs (Songs / Albums / Singles)\n"
-        "  /             Search current view (tracks, albums, artists, playlists)\n\n"
+        "  s / S              Open Sort Picker / Flip sort direction\n"
+        "  v / V              Switch Artist tabs (Songs / Albums / Singles)\n"
+        "  /  (Esc to clear)  Search current view (tracks, albums, artists, playlists)\n\n"
         "[b]Playback & Library[/]\n"
-        "  Space         Play / Pause\n"
-        "  n / p         Next / Previous track\n"
-        "  [ / ]         Seek -10s / +10s\n"
-        "  - / +         Volume -5% / +5%\n"
-        "  a             Add selected track to Queue\n"
-        "  f             Toggle Favorite (♥)\n"
-        "  A / R         Go to Album / Go to Artist (selected or playing track)\n"
-        "  z / r         Toggle Shuffle / Cycle Repeat (off → all → one)\n"
-        "  L / q         Server Login / Quit"
+        "  Space              Play / Pause\n"
+        "  P                  Push queue to Navidrome (Subsonic bridge)\n"
+        "  Ctrl+p             Pull play queue from Navidrome\n"
+        "  n / p              Next / Previous track\n"
+        "  [ / ]              Seek -10s / +10s\n"
+        "  - / +              Volume -5% / +5%\n"
+        "  a                  Add selected track to Queue\n"
+        "  f                  Toggle Favorite (♥)\n"
+        "  A / R              Go to Album / Go to Artist (selected or playing track)\n"
+        "  z / r              Toggle Shuffle / Cycle Repeat (off → all → one)\n"
+        "  L / q              Server Login / Quit"
     )
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._pending_g_time: float = 0.0
 
     def compose(self) -> ComposeResult:
         with Vertical(id="help-box"):
             with VerticalScroll(id="help-scroll"):
                 yield Static(self.HELP_BODY, id="help-text")
-            yield Static("j/k: Scroll   Esc / q / ?: Close", id="help-footer")
+            yield Static("j/k, D/U, gg/G: Scroll   Esc / q / ?: Close", id="help-footer")
 
     def on_key(self, event: events.Key) -> None:
         sc = self.query_one("#help-scroll", VerticalScroll)
+        now = time.monotonic()
+        if event.key == "g":
+            event.stop()
+            if now - self._pending_g_time <= 0.7:
+                self._pending_g_time = 0.0
+                sc.scroll_home(animate=False)
+            else:
+                self._pending_g_time = now
+            return
+        self._pending_g_time = 0.0
+
         if event.key in ("escape", "q", "question_mark", "?"):
             event.stop()
             self.dismiss(None)
@@ -353,6 +404,21 @@ class HelpModal(ModalScreen[None]):
         elif event.key == "k":
             event.stop()
             sc.scroll_up(animate=False)
+        elif event.key == "G":
+            event.stop()
+            sc.scroll_end(animate=False)
+        elif event.key in ("D", "ctrl+d"):
+            event.stop()
+            sc.scroll_relative(y=max(1, sc.size.height // 2), animate=False)
+        elif event.key in ("U", "ctrl+u"):
+            event.stop()
+            sc.scroll_relative(y=-max(1, sc.size.height // 2), animate=False)
+        elif event.key == "ctrl+f":
+            event.stop()
+            sc.scroll_page_down(animate=False)
+        elif event.key == "ctrl+b":
+            event.stop()
+            sc.scroll_page_up(animate=False)
 
 
 class SwingMusicApp(App):
@@ -691,6 +757,8 @@ class SwingMusicApp(App):
         Binding("5", "nav_5", "Playlists", show=False),
         Binding("6", "nav_6", "Queue", show=False),
         Binding("tab", "toggle_sidebar", "Switch Pane", show=False),
+        Binding("P", "push_navidrome", "Push to Navidrome", show=False),
+        Binding("ctrl+p", "pull_navidrome", "Pull from Navidrome", show=False),
     ]
 
     def __init__(self) -> None:
@@ -707,18 +775,48 @@ class SwingMusicApp(App):
         )
         self.mpris = MPRISService(self.player)
 
+        # Subsonic/Navidrome bridge configuration (optional).
+        self.subsonic_client: SubsonicClient | None = None
+        self.navidrome_bridge: NavidromeBridge | None = None
+        self._sub_target_cfg = self.cfg.subsonic or self.cfg.navidrome
+        if self._sub_target_cfg is not None and self._sub_target_cfg.url:
+            self.subsonic_client = SubsonicClient(
+                self._sub_target_cfg.url,
+                username=self._sub_target_cfg.username,
+                password=self._sub_target_cfg.password,
+                token=self._sub_target_cfg.token,
+                salt=self._sub_target_cfg.salt,
+            )
+            if not self.subsonic_client.token and self._sub_target_cfg.username and self._sub_target_cfg.password:
+                try:
+                    # Navidrome (and Subsonic >= 1.16) authenticate via salt.view
+                    self.subsonic_client.fetch_salt()
+                except Exception:
+                    try:
+                        self.subsonic_client.login()
+                    except Exception:
+                        pass
+            self.navidrome_bridge = NavidromeBridge(self.subsonic_client)
+
         self.current_view: str = "favorites"
         self.current_folder_path: str = "$home"
         self.folder_stack: list[str] = []
         self.subview_stack: list[tuple[str, str]] = []  # e.g. [("album", hash)]
         self.rows_meta: list[tuple[str, Any]] = []  # ("folder"|"track"|"album"|"artist"|"playlist"|"parent", obj)
         self.current_tracks: list[Track] = []
+        # Full (unfiltered) track list backing the current view. When a filter is
+        # active, current_tracks only holds the matches, but playback should
+        # continue through this list so the queue keeps the normal order.
+        self.playback_context: list[Track] = []
         self.last_search_query: str = ""
         self.artist_tab: str = "songs"
         self.artist_sort_mode: str = "popularity"
         self.artist_cache: dict[str, ArtistPage] = {}
         self.cover_cache: dict[str, bytes] = {}
         self._qnp_cover_key: str = ""
+        self._pending_key: str = ""
+        self._pending_key_time: float = 0.0
+        self._last_pushed_trackhash: str = ""
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="body"):
@@ -752,7 +850,7 @@ class SwingMusicApp(App):
                         yield Static("", id="qnp-progress")
                         yield Static("Space: Play/Pause  n/p: Skip\nA: Album   R: Artist   f: Fav", id="qnp-actions")
                     yield DataTable(id="content-table", cursor_type="row")
-                yield Static("j/k: Move   h/l: Back/Open   s: Sort   /: Search   Space: Play/Pause   ?: Help", id="status-line")
+                yield Static("j/k: Move   h/l: Back/Open   s: Sort   /: Search   Space: Play/Pause   P: Push to Navidrome   Ctrl+p: Pull from Navidrome   ?: Help", id="status-line")
         with Horizontal(id="player-bar"):
             yield Static("[dim]Nothing playing[/]", id="now-playing-left")
             yield Static("", id="now-playing-center")
@@ -771,6 +869,9 @@ class SwingMusicApp(App):
             self.action_open_login()
         else:
             self._verify_and_load()
+        target_cfg = self._sub_target_cfg
+        if target_cfg is not None and getattr(target_cfg, "auto_pull_on_start", False) and self.subsonic_client is not None:
+            self._pull_navidrome_worker()
 
     def _on_player_change(self) -> None:
         self.mpris.emit_update()
@@ -778,6 +879,7 @@ class SwingMusicApp(App):
             self.call_from_thread(self._refresh_player_bar)
         except Exception:
             pass
+        self._maybe_auto_push()
 
     def _refresh_player_bar(self) -> None:
         t = self.player.current_track
@@ -1003,8 +1105,9 @@ class SwingMusicApp(App):
                     tracks = sort_tracks(self.api.get_playlist_tracks(key), sort_mode)
                     label = "Playlist"
                 if ql:
-                    tracks = [t for t in tracks if ql in t.title.lower() or ql in t.artists.lower() or ql in t.album.lower()]
-                    self.call_from_thread(self._render_tracks, f"{label} • Filter: \"{q}\" ({len(tracks)})", tracks, True)
+                    full = tracks
+                    tracks = [t for t in full if ql in t.title.lower() or ql in t.artists.lower() or ql in t.album.lower()]
+                    self.call_from_thread(self._render_tracks, f"{label} • Filter: \"{q}\" ({len(tracks)})", tracks, True, full)
                 else:
                     self.call_from_thread(self._render_tracks, f"{label}  ({len(tracks)} tracks)", tracks, True)
                 return
@@ -1023,8 +1126,9 @@ class SwingMusicApp(App):
             elif view == "favorites":
                 tracks = sort_tracks(self.api.get_favorites(500), sort_mode)
                 if ql:
-                    tracks = [t for t in tracks if ql in t.title.lower() or ql in t.artists.lower() or ql in t.album.lower()]
-                    self.call_from_thread(self._render_tracks, f"♥ Favorites • Filter: \"{q}\" ({len(tracks)})", tracks, False)
+                    full = tracks
+                    tracks = [t for t in full if ql in t.title.lower() or ql in t.artists.lower() or ql in t.album.lower()]
+                    self.call_from_thread(self._render_tracks, f"♥ Favorites • Filter: \"{q}\" ({len(tracks)})", tracks, False, full)
                 else:
                     self.call_from_thread(self._render_tracks, f"♥ Favorites ({len(tracks)})", tracks, False)
             elif view == "albums":
@@ -1061,6 +1165,7 @@ class SwingMusicApp(App):
             table.add_column(col)
         self.rows_meta.clear()
         self.current_tracks.clear()
+        self.playback_context.clear()
         return table
 
     def _render_folder(self, res) -> None:
@@ -1078,6 +1183,7 @@ class SwingMusicApp(App):
             self.rows_meta.append(("folder", f))
 
         self.current_tracks = list(res.tracks)
+        self.playback_context = list(res.tracks)
         for i, t in enumerate(res.tracks, start=1):
             fav = "♥" if t.is_favorite else ""
             table.add_row(str(i), t.title, t.artists, t.album, fmt_time(t.duration), fav)
@@ -1085,13 +1191,20 @@ class SwingMusicApp(App):
 
         self._set_status(f"{len(res.folders)} folders, {len(res.tracks)} tracks  •  j/k: Move  l/Enter: Open/Play  h: Up  s: Sort")
 
-    def _render_tracks(self, title: str, tracks: list[Track], has_back: bool) -> None:
+    def _render_tracks(
+        self,
+        title: str,
+        tracks: list[Track],
+        has_back: bool,
+        playback_tracks: list[Track] | None = None,
+    ) -> None:
         self.query_one("#view-title", Static).update(title)
         table = self._reset_table(["#", "Title", "Artist", "Album", "Time", "♥"])
         if has_back:
             table.add_row("..", "↰  .. (Back)", "", "", "", "")
             self.rows_meta.append(("parent", None))
         self.current_tracks = list(tracks)
+        self.playback_context = list(playback_tracks) if playback_tracks is not None else list(tracks)
         for i, t in enumerate(tracks, start=1):
             fav = "♥" if t.is_favorite else ""
             table.add_row(str(i), t.title, t.artists, t.album, fmt_time(t.duration), fav)
@@ -1151,6 +1264,7 @@ class SwingMusicApp(App):
 
         if self.artist_tab == "songs":
             tracks = sort_tracks(page.tracks, self.artist_sort_mode)
+            full_tracks = tracks
             if ql:
                 tracks = [t for t in tracks if ql in t.title.lower() or ql in t.album.lower() or ql in t.artists.lower()]
             title = f"Artist • {page.artist.name} • Filter: \"{q}\" ({len(tracks)})" if ql else f"Artist • {page.artist.name}"
@@ -1159,6 +1273,7 @@ class SwingMusicApp(App):
             table.add_row("..", "↰  .. (Back)", "", "", "", "")
             self.rows_meta.append(("parent", None))
             self.current_tracks = list(tracks)
+            self.playback_context = list(full_tracks)
             for i, t in enumerate(tracks, start=1):
                 fav = "♥" if t.is_favorite else ""
                 table.add_row(str(i), t.title, t.album, fmt_year(t.date), fmt_time(t.duration), fav)
@@ -1237,6 +1352,7 @@ class SwingMusicApp(App):
         self.query_one("#view-title", Static).update(title)
         table = self._reset_table(["#", "Title", "Artist", "Time", "♥"])
         self.current_tracks = list(self.player.queue)
+        self.playback_context = list(self.player.queue)
         for i, t in enumerate(self.player.queue, start=1):
             if ql and ql not in t.title.lower() and ql not in t.artists.lower() and ql not in t.album.lower():
                 continue
@@ -1277,11 +1393,19 @@ class SwingMusicApp(App):
             self.subview_stack.append(("playlist", obj.id))
             self._load_current_view()
         elif kind == "track" and isinstance(obj, Track):
+            ctx = self.playback_context or self.current_tracks
             try:
-                t_idx = self.current_tracks.index(obj)
-            except ValueError:
-                t_idx = 0
-            self.player.play_tracks(self.current_tracks, start_index=t_idx)
+                t_idx = next(i for i, t in enumerate(ctx) if t is obj)
+            except StopIteration:
+                try:
+                    t_idx = ctx.index(obj)
+                except ValueError:
+                    ctx = self.current_tracks
+                    try:
+                        t_idx = ctx.index(obj)
+                    except ValueError:
+                        t_idx = 0
+            self.player.play_tracks(ctx, start_index=t_idx)
             self._set_status(f"Playing: {obj.title} — {obj.artists}")
             if self.current_view == "queue":
                 self._render_queue()
@@ -1306,9 +1430,20 @@ class SwingMusicApp(App):
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
         self._activate_row()
 
+    def _move_table_by(self, table: DataTable, delta: int) -> None:
+        if table.row_count <= 0:
+            return
+        target = max(0, min(table.row_count - 1, table.cursor_row + delta))
+        table.move_cursor(row=target, animate=False)
+
+    def _table_visible_rows(self, table: DataTable) -> int:
+        header_h = 1 if table.show_header else 0
+        return max(1, table.size.height - header_h)
+
     def on_key(self, event: events.Key) -> None:
         search_bar = self.query_one("#search-bar", Input)
         if search_bar.has_focus:
+            self._pending_key = ""
             if event.key == "escape":
                 event.stop()
                 search_bar.remove_class("visible")
@@ -1321,31 +1456,139 @@ class SwingMusicApp(App):
 
         nav = self.query_one("#nav-list", ListView)
         table = self.query_one("#content-table", DataTable)
+        now = time.monotonic()
+
+        # Expire stale multi-key sequences (gg, ctrl+w ...)
+        if self._pending_key and (now - self._pending_key_time > 0.7):
+            self._pending_key = ""
+
+        # Handle <C-w> window switching prefix
+        if self._pending_key == "ctrl+w":
+            self._pending_key = ""
+            if event.key in ("h", "left"):
+                event.stop()
+                nav.focus()
+                return
+            if event.key in ("l", "right"):
+                event.stop()
+                table.focus()
+                return
+            if event.key in ("w", "ctrl+w"):
+                event.stop()
+                if nav.has_focus:
+                    table.focus()
+                else:
+                    nav.focus()
+                return
+
+        if event.key == "ctrl+w":
+            event.stop()
+            self._pending_key = "ctrl+w"
+            self._pending_key_time = now
+            return
+
+        # Direct pane focus (<C-h> / <C-l>)
+        if event.key == "ctrl+h":
+            event.stop()
+            self._pending_key = ""
+            nav.focus()
+            return
+        if event.key == "ctrl+l":
+            event.stop()
+            self._pending_key = ""
+            table.focus()
+            return
 
         if nav.has_focus:
+            if event.key == "g":
+                event.stop()
+                if self._pending_key == "g":
+                    self._pending_key = ""
+                    if len(nav.children) > 0:
+                        nav.index = 0
+                else:
+                    self._pending_key = "g"
+                    self._pending_key_time = now
+                return
+            self._pending_key = ""
+
             if event.key == "j":
                 event.stop()
                 nav.action_cursor_down()
             elif event.key == "k":
                 event.stop()
                 nav.action_cursor_up()
+            elif event.key == "G":
+                event.stop()
+                if len(nav.children) > 0:
+                    nav.index = len(nav.children) - 1
+            elif event.key in ("D", "ctrl+d"):
+                event.stop()
+                if len(nav.children) > 0:
+                    cur = nav.index or 0
+                    nav.index = min(len(nav.children) - 1, cur + max(1, len(nav.children) // 2))
+            elif event.key in ("U", "ctrl+u"):
+                event.stop()
+                if len(nav.children) > 0:
+                    cur = nav.index or 0
+                    nav.index = max(0, cur - max(1, len(nav.children) // 2))
             elif event.key == "l":
                 event.stop()
                 nav.action_select_cursor()
         elif table.has_focus:
+            if event.key == "g":
+                event.stop()
+                if self._pending_key == "g":
+                    self._pending_key = ""
+                    if table.row_count > 0:
+                        table.move_cursor(row=0, animate=False)
+                else:
+                    self._pending_key = "g"
+                    self._pending_key_time = now
+                return
+            self._pending_key = ""
+
             if event.key == "j":
                 event.stop()
                 table.action_cursor_down()
             elif event.key == "k":
                 event.stop()
                 table.action_cursor_up()
-            elif event.key == "g":
-                event.stop()
-                table.move_cursor(row=0)
             elif event.key == "G":
                 event.stop()
                 if table.row_count > 0:
-                    table.move_cursor(row=table.row_count - 1)
+                    table.move_cursor(row=table.row_count - 1, animate=False)
+            elif event.key in ("D", "ctrl+d"):
+                event.stop()
+                half = max(1, self._table_visible_rows(table) // 2)
+                self._move_table_by(table, half)
+            elif event.key in ("U", "ctrl+u"):
+                event.stop()
+                half = max(1, self._table_visible_rows(table) // 2)
+                self._move_table_by(table, -half)
+            elif event.key == "ctrl+f":
+                event.stop()
+                table.action_page_down()
+            elif event.key == "ctrl+b":
+                event.stop()
+                table.action_page_up()
+            elif event.key == "ctrl+e":
+                event.stop()
+                table.scroll_down(animate=False)
+            elif event.key == "ctrl+y":
+                event.stop()
+                table.scroll_up(animate=False)
+            elif event.key == "H":
+                event.stop()
+                if table.row_count > 0:
+                    top_row = max(0, min(table.row_count - 1, int(table.scroll_offset.y)))
+                    table.move_cursor(row=top_row, animate=False)
+            elif event.key == "M":
+                event.stop()
+                if table.row_count > 0:
+                    vis = self._table_visible_rows(table)
+                    mid_row = max(0, min(table.row_count - 1, int(table.scroll_offset.y) + vis // 2))
+                    table.move_cursor(row=mid_row, animate=False)
             elif event.key == "l":
                 event.stop()
                 self._activate_row()
@@ -1353,6 +1596,14 @@ class SwingMusicApp(App):
                 event.stop()
                 if not self._go_back():
                     nav.focus()
+            elif event.key in ("ctrl+o", "backspace"):
+                event.stop()
+                self._go_back()
+            elif event.key == "escape" and self.last_search_query:
+                event.stop()
+                self.last_search_query = ""
+                search_bar.value = ""
+                self._load_current_view()
 
     def action_open_sort(self) -> None:
         cur = self.artist_sort_mode if self._in_artist_view() else self.cfg.sort_mode
@@ -1418,6 +1669,10 @@ class SwingMusicApp(App):
 
     def action_toggle_pause(self) -> None:
         self.player.toggle_pause()
+        target_cfg = self._sub_target_cfg
+        if target_cfg is not None and getattr(target_cfg, "auto_sync_on_pause", False) and self.subsonic_client is not None:
+            if self.player.current_track is not None and not self.player.is_playing and self.player.is_paused:
+                self._push_navidrome_worker()
 
     def action_next_track(self) -> None:
         self.player.next_track()
@@ -1540,10 +1795,81 @@ class SwingMusicApp(App):
             self.call_from_thread(self._set_status, f"{state} Favorites: {track.title}")
             self.call_from_thread(self._load_current_view)
 
+    def _maybe_auto_push(self) -> None:
+        """Push the queue to the Subsonic server when the active track changes."""
+        if self.subsonic_client is None or self.navidrome_bridge is None:
+            return
+        cur = self.player.current_track
+        if cur is None:
+            return
+        key = getattr(cur, "trackhash", None) or cur.title
+        if key == self._last_pushed_trackhash:
+            return
+        self._last_pushed_trackhash = key
+        self._push_navidrome_worker()
+
+    def action_push_navidrome(self) -> None:
+        self._push_navidrome_worker()
+
+    @work(thread=True)
+    def _push_navidrome_worker(self) -> None:
+        bridge = self.navidrome_bridge
+        if bridge is None or self.subsonic_client is None:
+            self.call_from_thread(self._set_status, "No Subsonic/Navidrome configured (set [subsonic] or [navidrome] in the config)")
+            return
+        try:
+            idx = self.player.index if self.player.index >= 0 else 0
+            ok = bridge.push(list(self.player.queue), idx, self.player.position)
+        except Exception as exc:
+            self.call_from_thread(self._set_status, f"[#ff6b81]Navidrome push failed: {exc}[/]")
+            return
+        if ok:
+            self.call_from_thread(self._set_status, f"Pushed {len(bridge.queue_ids)} track(s) to Navidrome")
+        else:
+            self.call_from_thread(self._set_status, "Some tracks could not be resolved to Navidrome ids")
+
+    def _push_navidrome_sync(self) -> None:
+        bridge = self.navidrome_bridge
+        if bridge is None or self.subsonic_client is None:
+            return
+        try:
+            idx = self.player.index if self.player.index >= 0 else 0
+            bridge.push(list(self.player.queue), idx, self.player.position)
+        except Exception:
+            pass
+
+    def action_pull_navidrome(self) -> None:
+        self._pull_navidrome_worker()
+
+    @work(thread=True)
+    def _pull_navidrome_worker(self) -> None:
+        bridge = self.navidrome_bridge
+        if bridge is None or self.subsonic_client is None:
+            self.call_from_thread(self._set_status, "No Subsonic/Navidrome configured (set [subsonic] or [navidrome] in the config)")
+            return
+        try:
+            result = bridge.pull(known_tracks=list(self.player.queue))
+        except Exception as exc:
+            self.call_from_thread(self._set_status, f"[#ff6b81]Navidrome pull failed: {exc}[/]")
+            return
+        if result is None:
+            self.call_from_thread(self._set_status, "Navidrome returned an empty queue")
+            return
+        tracks, index, position = result
+        try:
+            self.player.play_tracks(tracks, start_index=index)
+            if position > 0:
+                self.player.set_position(position)
+        except Exception as exc:
+            self.call_from_thread(self._set_status, f"[#ff6b81]Failed to load pulled queue: {exc}[/]")
+            return
+        self.call_from_thread(self._set_status, f"Loaded {len(tracks)} track(s) from Navidrome (position {fmt_time(position)})")
+
     def action_show_help(self) -> None:
         self.push_screen(HelpModal())
 
     def action_quit_app(self) -> None:
+        self._push_navidrome_sync()
         self.player.shutdown()
         self.mpris.stop()
         self.exit()
