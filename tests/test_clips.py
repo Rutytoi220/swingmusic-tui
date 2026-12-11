@@ -1,0 +1,125 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from swingmusic_tui import clips
+
+
+class ClipCacheTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "clips.json"
+        self.patch = mock.patch.object(clips, "CLIPS_FILE", self.path)
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+
+    def test_round_trip(self) -> None:
+        entry = clips.ClipEntry(
+            url="https://www.youtube.com/watch?v=abc12345678",
+            title="Song (Official Video)",
+            offset=10.5,
+            video_id="abc12345678",
+        )
+        clips.put("hash1", entry)
+        loaded = clips.get("hash1")
+        assert loaded is not None
+        self.assertEqual(loaded.url, entry.url)
+        self.assertEqual(loaded.title, entry.title)
+        self.assertEqual(loaded.offset, 10.5)
+        self.assertEqual(loaded.video_id, entry.video_id)
+
+    def test_missing_and_invalid(self) -> None:
+        self.assertIsNone(clips.get("nope"))
+        self.path.write_text("{not json", encoding="utf-8")
+        self.assertIsNone(clips.get("nope"))
+
+    def test_put_keeps_other_entries(self) -> None:
+        clips.put("a", clips.ClipEntry(url="https://youtu.be/aaaaaaaaaaa"))
+        clips.put("b", clips.ClipEntry(url="https://youtu.be/bbbbbbbbbbb", offset=3))
+        raw = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(set(raw), {"a", "b"})
+        self.assertEqual(raw["b"]["offset"], 3)
+
+    def test_entry_without_url_is_ignored(self) -> None:
+        self.path.write_text(json.dumps({"a": {"title": "x"}}), encoding="utf-8")
+        self.assertIsNone(clips.get("a"))
+
+
+class UrlParsingTests(unittest.TestCase):
+    def test_video_id_extraction(self) -> None:
+        cases = {
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ": "dQw4w9WgXcQ",
+            "https://youtu.be/dQw4w9WgXcQ?t=10": "dQw4w9WgXcQ",
+            "https://www.youtube.com/shorts/dQw4w9WgXcQ": "dQw4w9WgXcQ",
+            "https://www.youtube.com/embed/dQw4w9WgXcQ": "dQw4w9WgXcQ",
+            "dQw4w9WgXcQ": "",
+            "https://example.com/nope": "",
+        }
+        for url, expected in cases.items():
+            with self.subTest(url=url):
+                self.assertEqual(clips.video_id_from_url(url), expected)
+
+    def test_format_offset(self) -> None:
+        self.assertEqual(clips.format_offset(10), "+10.0s")
+        self.assertEqual(clips.format_offset(-2.5), "−2.5s")
+
+
+class SearchTests(unittest.TestCase):
+    def _run(self, stdout: str, returncode: int = 0):
+        fake = mock.Mock(returncode=returncode, stdout=stdout, stderr="")
+        return mock.patch.object(clips.subprocess, "run", return_value=fake)
+
+    def test_parses_results(self) -> None:
+        out = (
+            "dQw4w9WgXcQ\tSong (Official Video)\tArtistVEVO\t213\n"
+            "aaaaaaaaaaa\tLive version\tSome Channel\tNA\n"
+            "not-an-id\tBad row\t\t\n"
+        )
+        with self._run(out):
+            results = clips.search("artist song")
+        self.assertEqual(len(results), 2)
+        self.assertEqual(results[0].video_id, "dQw4w9WgXcQ")
+        self.assertEqual(results[0].title, "Song (Official Video)")
+        self.assertEqual(results[0].channel, "ArtistVEVO")
+        self.assertEqual(results[0].duration, 213.0)
+        self.assertEqual(results[1].duration, 0.0)
+        self.assertEqual(results[0].url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+
+    def test_empty_query_does_not_spawn(self) -> None:
+        with mock.patch.object(clips.subprocess, "run") as run:
+            self.assertEqual(clips.search("   "), [])
+            run.assert_not_called()
+
+    def test_failed_process_returns_empty(self) -> None:
+        with self._run("", returncode=1):
+            self.assertEqual(clips.search("x"), [])
+
+
+class ResolveTests(unittest.TestCase):
+    def test_picks_first_http_url(self) -> None:
+        fake = mock.Mock(returncode=0, stdout="https://rr1.googlevideo.com/videoplayback?x=1\n", stderr="")
+        with mock.patch.object(clips.subprocess, "run", return_value=fake):
+            self.assertEqual(
+                clips.resolve_stream("https://youtu.be/dQw4w9WgXcQ"),
+                "https://rr1.googlevideo.com/videoplayback?x=1",
+            )
+
+    def test_failure_message_is_readable(self) -> None:
+        fake = mock.Mock(returncode=1, stdout="", stderr="ERROR: Video unavailable\n")
+        with mock.patch.object(clips.subprocess, "run", return_value=fake):
+            with self.assertRaises(RuntimeError) as ctx:
+                clips.resolve_stream("https://youtu.be/dQw4w9WgXcQ")
+        self.assertIn("Video unavailable", str(ctx.exception))
+
+    def test_no_url_in_output(self) -> None:
+        fake = mock.Mock(returncode=0, stdout="something else\n", stderr="")
+        with mock.patch.object(clips.subprocess, "run", return_value=fake):
+            with self.assertRaises(RuntimeError):
+                clips.resolve_stream("https://youtu.be/dQw4w9WgXcQ")
+
+
+if __name__ == "__main__":
+    unittest.main()

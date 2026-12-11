@@ -34,6 +34,7 @@ First time you open it, just put in your Swing Music URL, username, and password
 - `h` / `l` or `Enter` — go back / open or play (`Ctrl+o` / `Backspace` jump back)
 - `Ctrl+h` / `Ctrl+w w` (or `Tab`) — switch between sidebar and track list
 - `Ctrl+l` — toggle lyrics for the current track (synced lyrics follow playback)
+- `c` (or `Ctrl+Shift+C`) — show the track's YouTube clip, muted and synced
 - `1`–`6` — Home, Favorites, Albums, Artists, Playlists, Queue
 - `/` — search whatever tab you're in
 - `s` / `S` — sort / reverse sort
@@ -179,6 +180,41 @@ what the TUI shows:
 - Synced lyrics highlight the current line and auto-scroll as the song plays
 - Unsynced lyrics are shown as plain text
 - `j` / `k`, `g` / `G`, `D` / `U` scroll; `Ctrl+l` or `Esc` closes
+
+## Clips (YouTube sync)
+
+Press `c` (or `Ctrl+Shift+C`, if your terminal forwards it) to open a clip
+overlay: the TUI searches YouTube for the playing track and streams the video
+into the terminal using kitty's graphics protocol. The clip is always silent —
+the Swing Music track keeps playing its own audio.
+
+Sync uses an offset, because music videos often have an intro:
+
+```
+video_time = song_position + offset
+```
+
+So if the song starts at 0:00 but the actual music starts at 0:10 in the video,
+set the offset to `+10s`. Press `[` / `]` to nudge it by 1 second, `{` / `}`
+by 10 seconds; the offset is saved per track in
+`~/.config/swingmusic-tui/clips.json`.
+
+Keys inside the overlay:
+
+- `c` / `Esc` — close (playback continues)
+- `Space`, `n` / `p` — play/pause and skip, like in the main view
+- `[` / `]`, `{` / `}` — adjust the offset (saved automatically)
+- `s` — search again and pick from the YouTube results
+- `u` — paste a specific YouTube URL
+- `r` — resync the clip with the song
+
+The first time a track is opened the best search result is used automatically;
+`clips.json` remembers your choice. Clips need `yt-dlp` and `ffmpeg` installed,
+and only work in a terminal that supports the kitty graphics protocol.
+
+If YouTube asks yt-dlp to sign in (bot check), export browser cookies in
+Netscape format to `~/.config/swingmusic-tui/cookies.txt`; they are picked up
+automatically.
 
 ## Configuration
 

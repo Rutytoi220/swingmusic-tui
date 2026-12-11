@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import datetime
 import io
 import os
@@ -30,7 +29,16 @@ from .api import (
     Track,
     sort_tracks,
 )
+from .clipview import ClipModal
+from .clips import available as clips_available
 from .config import AppConfig
+from .graphics import (
+    KITTY_PLACEHOLDER_CELL,
+    kitty_delete_payload,
+    kitty_graphics_enabled,
+    kitty_image_payload,
+    kitty_placeholder,
+)
 from .mpris import MPRISService
 from .player import AudioPlayer
 from .subsonic import NavidromeBridge, SubsonicClient
@@ -92,95 +100,6 @@ def render_cover_art(img_bytes: bytes, cols: int = 16, rows: int = 8) -> Text:
         return out
     except Exception:
         return Text("")
-
-
-# --- kitty graphics ---------------------------------------------------------
-
-# Placeholder character used by the kitty graphics protocol (Unicode placeholders).
-KITTY_PLACEHOLDER_CELL = "\U0010EEEE"
-
-# Combining diacritics that encode row/column numbers, from kitty's
-# rowcolumn-diacritics.txt (first 32 entries; covers every cover size we draw).
-_KITTY_ROWCOL_DIACRITICS = (
-    0x0305, 0x030D, 0x030E, 0x0310, 0x0312, 0x033D, 0x033E, 0x033F,
-    0x0346, 0x034A, 0x034B, 0x034C, 0x0350, 0x0351, 0x0352, 0x0357,
-    0x035B, 0x0363, 0x0364, 0x0365, 0x0366, 0x0367, 0x0368, 0x0369,
-    0x036A, 0x036B, 0x036C, 0x036D, 0x036E, 0x036F, 0x0483, 0x0484,
-)
-
-
-def kitty_graphics_enabled() -> bool:
-    """Whether cover art should use kitty's image protocol instead of half-blocks.
-
-    Set SWINGMUSIC_TUI_IMAGES=kitty (or =blocks) to force either renderer.
-    """
-    pref = os.environ.get("SWINGMUSIC_TUI_IMAGES", "").strip().lower()
-    if pref in {"kitty", "graphics", "on", "1", "true"}:
-        return True
-    if pref in {"blocks", "block", "halfblock", "halfblocks", "off", "0", "false", "none"}:
-        return False
-    if os.environ.get("KITTY_WINDOW_ID"):
-        return True
-    return "kitty" in os.environ.get("TERM", "").lower() or os.environ.get("TERM_PROGRAM", "").lower() == "kitty"
-
-
-def _kitty_png(img_bytes: bytes, size: int = 512) -> bytes:
-    """Center-crop to a square and re-encode as PNG for the graphics protocol."""
-    from PIL import Image
-
-    im = Image.open(io.BytesIO(img_bytes)).convert("RGB")
-    w, h = im.size
-    side = min(w, h)
-    left = (w - side) // 2
-    top = (h - side) // 2
-    im = im.crop((left, top, left + side, top + side))
-    im = im.resize((size, size), Image.Resampling.LANCZOS)
-    buf = io.BytesIO()
-    im.save(buf, format="PNG", optimize=True)
-    return buf.getvalue()
-
-
-def kitty_image_payload(img_bytes: bytes, image_id: int, cols: int, rows: int) -> str:
-    """Escape sequence that uploads a cover and creates a virtual placement for it."""
-    if not img_bytes or not (0 < image_id <= 0xFFFFFF) or cols <= 0 or rows <= 0:
-        return ""
-    try:
-        data = base64.standard_b64encode(_kitty_png(img_bytes)).decode("ascii")
-    except Exception:
-        return ""
-    keys = f"a=T,f=100,q=2,U=1,i={image_id},c={cols},r={rows}"
-    chunks = [data[i : i + 4096] for i in range(0, len(data), 4096)] or [""]
-    out: list[str] = []
-    for idx, chunk in enumerate(chunks):
-        more = ",m=1" if idx < len(chunks) - 1 else ""
-        head = keys if idx == 0 else ""
-        out.append(f"\x1b_G{head}{more};{chunk}\x1b\\")
-    return "".join(out)
-
-
-def kitty_delete_payload(image_id: int) -> str:
-    """Escape sequence that frees an uploaded image from the terminal's memory."""
-    return f"\x1b_Ga=d,d=i,i={image_id},q=2\x1b\\"
-
-
-def kitty_placeholder(image_id: int, cols: int, rows: int) -> Text:
-    """A grid of Unicode placeholder cells that kitty replaces with the image."""
-    style = f"#{image_id:06x}"
-    text = Text()
-    for row in range(rows):
-        text.append(
-            "".join(
-                KITTY_PLACEHOLDER_CELL
-                + chr(_KITTY_ROWCOL_DIACRITICS[row % len(_KITTY_ROWCOL_DIACRITICS)])
-                + chr(_KITTY_ROWCOL_DIACRITICS[col % len(_KITTY_ROWCOL_DIACRITICS)])
-                + chr(_KITTY_ROWCOL_DIACRITICS[0])
-                for col in range(cols)
-            ),
-            style=style,
-        )
-        if row < rows - 1:
-            text.append("\n")
-    return text
 
 
 def make_progress_bar(pos: float, dur: float, width: int = 28) -> str:
@@ -443,6 +362,7 @@ class HelpModal(ModalScreen[None]):
         "  h / l              Go back (or sidebar) / Open or Play\n"
         "  ^h / ^w w          Switch Sidebar ↔ Track list (also Tab)\n"
         "  ^l                 Toggle lyrics for the current track\n"
+        "  c  (or ^⇧c)        YouTube clip synced to the playing track (kitty)\n"
         "  ^o / Backspace     Jump back in navigation history\n"
         "  Enter              Open album/artist/playlist or Play track\n"
         "  1 – 6              Home / Favorites / Albums / Artists / Playlists / Queue\n\n"
@@ -461,7 +381,12 @@ class HelpModal(ModalScreen[None]):
         "  f                  Toggle Favorite (♥)\n"
         "  A / R              Go to Album / Go to Artist (selected or playing track)\n"
         "  z / r              Toggle Shuffle / Cycle Repeat (off → all → one)\n"
-        "  L / q              Server Login / Quit"
+        "  L / q              Server Login / Quit\n\n"
+        "[b]Clip overlay[/]\n"
+        "  c  (or Ctrl+Shift+C)  Show the YouTube video muted and synced\n"
+        "  [ / ]  { / }          Nudge clip offset by ±1s / ±10s (saved per track)\n"
+        "  s / u                 Pick another search result / paste a YouTube URL\n"
+        "  r                     Resync the clip with the song\n"
     )
 
     def __init__(self) -> None:
@@ -1105,7 +1030,7 @@ class SwingMusicApp(App):
                         yield Static("", id="qnp-progress")
                         yield Static("Space: Play/Pause  n/p: Skip\nA: Album   R: Artist   f: Fav", id="qnp-actions")
                     yield DataTable(id="content-table", cursor_type="row")
-                yield Static("j/k: Move   h/l: Back/Open   s: Sort   /: Search   Space: Play/Pause   P: Push to Navidrome   Ctrl+p: Pull from Navidrome   ?: Help", id="status-line")
+                yield Static("j/k: Move   h/l: Back/Open   s: Sort   /: Search   Space: Play/Pause   c: Clip   P: Push to Navidrome   Ctrl+p: Pull from Navidrome   ?: Help", id="status-line")
         with Horizontal(id="player-bar"):
             yield Static("[dim]Nothing playing[/]", id="now-playing-left")
             yield Static("", id="now-playing-center")
@@ -1772,6 +1697,12 @@ class SwingMusicApp(App):
                 self.query_one("#content-table", DataTable).focus()
             return
 
+        if event.key in ("c", "ctrl+shift+c") and len(self.screen_stack) == 1:
+            event.stop()
+            self._pending_key = ""
+            self.action_toggle_clip()
+            return
+
         nav = self.query_one("#nav-list", ListView)
         table = self.query_one("#content-table", DataTable)
         now = time.monotonic()
@@ -2183,6 +2114,21 @@ class SwingMusicApp(App):
 
     def action_show_help(self) -> None:
         self.push_screen(HelpModal())
+
+    def action_toggle_clip(self) -> None:
+        if isinstance(self.screen, ClipModal):
+            self.screen.dismiss(None)
+            return
+        if not self.kitty_images:
+            self._set_status("Clip view needs kitty graphics — run sw-tui inside kitty")
+            return
+        if not clips_available():
+            self._set_status("Clip view needs yt-dlp and ffmpeg installed")
+            return
+        if self.player.current_track is None:
+            self._set_status("Nothing playing — start a track to see its clip")
+            return
+        self.push_screen(ClipModal(self.player, self._terminal_write))
 
     def action_toggle_lyrics(self) -> None:
         if isinstance(self.screen, LyricsModal):

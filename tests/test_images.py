@@ -13,6 +13,7 @@ from swingmusic_tui.app import (
     kitty_placeholder,
     render_cover_art,
 )
+from swingmusic_tui.graphics import kitty_png_payload
 
 
 def make_png(size=(64, 64), color=(200, 40, 40)) -> bytes:
@@ -62,6 +63,14 @@ class KittyPayloadTests(unittest.TestCase):
 
     def test_delete_payload(self) -> None:
         self.assertEqual(kitty_delete_payload(42), "\x1b_Ga=d,d=i,i=42,q=2\x1b\\")
+
+    def test_png_payload_for_video_frames(self) -> None:
+        payload = kitty_png_payload(make_png(), image_id=0xE0FF01, cols=64, rows=18)
+        head = payload.split(";", 1)[0]
+        for key in ("a=T", "f=100", "q=2", "U=1", f"i={0xE0FF01}", "c=64", "r=18"):
+            self.assertIn(key, head)
+        self.assertEqual(kitty_png_payload(b"", 1, 4, 2), "")
+        self.assertEqual(kitty_png_payload(make_png(), 0xFFFFFF + 1, 4, 2), "")
 
 
 class DetectionTests(unittest.TestCase):
