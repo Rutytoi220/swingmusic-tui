@@ -1057,11 +1057,11 @@ class SwingMusicApp(App):
             self._pull_navidrome_worker()
 
     def _on_player_change(self) -> None:
+        # Called from the player's monitor thread while it holds the player lock.
+        # Never block here waiting on the UI thread (it may be re-rendering the
+        # queue and waiting for that same lock -> deadlock at track changes).
+        # The 0.5s player-bar timer picks up state changes instead.
         self.mpris.emit_update()
-        try:
-            self.call_from_thread(self._refresh_player_bar)
-        except Exception:
-            pass
         self._maybe_auto_push()
 
     def _refresh_player_bar(self) -> None:
@@ -1182,9 +1182,28 @@ class SwingMusicApp(App):
                 cover_w.update(Text("\n\n\n     Loading…\n\n\n", style="dim"))
                 self._fetch_qnp_cover(t, ckey)
 
+    def _cell_aspect(self) -> float:
+        """Terminal cell height/width ratio (kitty reports this via TIOCGWINSZ)."""
+        try:
+            import fcntl
+            import struct
+            import termios
+
+            data = fcntl.ioctl(0, termios.TIOCGWINSZ, b"\0" * 8)
+            rows, cols, xpix, ypix = struct.unpack("HHHH", data)
+            if rows and cols and xpix and ypix:
+                return (ypix / rows) / (xpix / cols)
+        except Exception:
+            pass
+        return 2.0
+
     def _qnp_cover_size(self) -> tuple[int, int]:
-        rows = 12 if self.size.height >= 34 else 10
-        return rows * 2, rows
+        height = self.size.height
+        cols = 32 if height >= 42 else 28 if height >= 36 else 24 if height >= 31 else 20
+        aspect = self._cell_aspect()
+        rows = max(6, min(height - 9, round(cols / aspect)))
+        cols = max(10, round(rows * aspect))
+        return cols, rows
 
     def _show_qnp_cover(self, ckey: str, raw: bytes) -> None:
         if self._qnp_cover_key != ckey:

@@ -72,7 +72,8 @@ def _kitty_png(img_bytes: bytes, size: int = 512) -> bytes:
     left = (w - side) // 2
     top = (h - side) // 2
     im = im.crop((left, top, left + side, top + side))
-    im = im.resize((size, size), Image.Resampling.LANCZOS)
+    if side > size:
+        im = im.resize((size, size), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
     im.save(buf, format="PNG", optimize=True)
     return buf.getvalue()

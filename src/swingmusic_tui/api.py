@@ -438,7 +438,7 @@ class SwingMusicAPI:
         img = track.image or (f"{track.albumhash}.webp" if track.albumhash else "")
         if not img:
             return b""
-        for ep in (f"/img/thumbnail/medium/{img}", f"/img/thumbnail/small/{img}", f"/img/thumbnail/{img}"):
+        for ep in (f"/img/thumbnail/{img}", f"/img/thumbnail/large/{img}", f"/img/thumbnail/medium/{img}", f"/img/thumbnail/small/{img}"):
             try:
                 r = self._client.get(self._url(ep))
                 if r.status_code == 200 and r.content:
