@@ -139,6 +139,11 @@ class AudioPlayer:
         self.position: float = 0.0
         self.duration: float = 0.0
 
+        # Playback order used when shuffle is on. Entries are indexes into
+        # self.queue; _shuffle_cursor points at the index of the current track.
+        self._shuffle_order: list[int] = []
+        self._shuffle_cursor: int = 0
+
         self._proxy = _AuthStreamProxy(api, quality=quality)
         self._proc: subprocess.Popen | None = None
         self._sock_path: str = ""
@@ -234,8 +239,44 @@ class AudioPlayer:
             self._pending_seek = pos
             self.is_playing = False
             self.is_paused = True
+            if self.shuffle:
+                self._rebuild_shuffle_order()
         self._notify()
         return True
+
+    def _rebuild_shuffle_order(self) -> None:
+        """Create a fresh shuffled play order with the current track first."""
+        n = len(self.queue)
+        if n == 0:
+            self._shuffle_order = []
+            self._shuffle_cursor = 0
+            return
+        anchor = min(max(self.index, 0), n - 1)
+        rest = [i for i in range(n) if i != anchor]
+        random.shuffle(rest)
+        self._shuffle_order = [anchor] + rest
+        self._shuffle_cursor = 0
+
+    def _ensure_shuffle_order(self) -> None:
+        if not self.shuffle or not self.queue:
+            self._shuffle_order = []
+            self._shuffle_cursor = 0
+            return
+        n = len(self.queue)
+        if (
+            len(self._shuffle_order) != n
+            or any(i < 0 or i >= n for i in self._shuffle_order)
+            or self.index not in self._shuffle_order
+        ):
+            self._rebuild_shuffle_order()
+
+    def queue_display(self) -> list[tuple[int, Track]]:
+        """Queue in playback order: shuffled upcoming tracks when shuffle is on."""
+        with self._lock:
+            if not self.shuffle:
+                return list(enumerate(self.queue))
+            self._ensure_shuffle_order()
+            return [(i, self.queue[i]) for i in self._shuffle_order]
 
     def play_tracks(self, tracks: list[Track], start_index: int = 0) -> None:
         with self._lock:
@@ -243,6 +284,11 @@ class AudioPlayer:
                 return
             self.queue = list(tracks)
             self.index = max(0, min(start_index, len(self.queue) - 1))
+            if self.shuffle:
+                self._rebuild_shuffle_order()
+            else:
+                self._shuffle_order = []
+                self._shuffle_cursor = 0
             self._pending_seek = 0.0
             self._start_current()
             self.persist_session()
@@ -250,6 +296,8 @@ class AudioPlayer:
     def enqueue(self, track: Track) -> None:
         with self._lock:
             self.queue.append(track)
+            if self.shuffle and self._shuffle_order:
+                self._shuffle_order.append(len(self.queue) - 1)
             if self.current_track is None:
                 self.index = len(self.queue) - 1
                 self._start_current()
@@ -457,8 +505,19 @@ class AudioPlayer:
                 self._start_current()
                 return
             if self.shuffle and len(self.queue) > 1:
-                candidates = [i for i in range(len(self.queue)) if i != self.index]
-                self.index = random.choice(candidates)
+                self._ensure_shuffle_order()
+                nxt = self._shuffle_cursor + 1
+                if nxt < len(self._shuffle_order):
+                    self._shuffle_cursor = nxt
+                    self.index = self._shuffle_order[nxt]
+                elif self.repeat == "all":
+                    self._rebuild_shuffle_order()
+                    if len(self._shuffle_order) > 1:
+                        self._shuffle_cursor = 1
+                        self.index = self._shuffle_order[1]
+                else:
+                    self.stop()
+                    return
                 self._start_current()
                 return
             if self.index + 1 < len(self.queue):
@@ -476,6 +535,18 @@ class AudioPlayer:
                 return
             if self.position > 4.0:
                 self.seek(-self.position)
+                return
+            if self.shuffle and len(self.queue) > 1:
+                self._ensure_shuffle_order()
+                if self._shuffle_cursor > 0:
+                    self._shuffle_cursor -= 1
+                elif self.repeat == "all":
+                    self._shuffle_cursor = len(self._shuffle_order) - 1
+                else:
+                    self._start_current()
+                    return
+                self.index = self._shuffle_order[self._shuffle_cursor]
+                self._start_current()
                 return
             if self.index > 0:
                 self.index -= 1
@@ -532,6 +603,11 @@ class AudioPlayer:
     def toggle_shuffle(self) -> bool:
         with self._lock:
             self.shuffle = not self.shuffle
+            if self.shuffle:
+                self._rebuild_shuffle_order()
+            else:
+                self._shuffle_order = []
+                self._shuffle_cursor = 0
             self._notify()
             return self.shuffle
 

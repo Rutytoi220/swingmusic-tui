@@ -41,7 +41,7 @@ First time you open it, just put in your Swing Music URL, username, and password
 - `n` / `p` — next / previous track
 - `[` / `]` — seek -10s / +10s
 - `-` / `+` — volume
-- `z` / `r` — shuffle / repeat
+- `z` / `r` — shuffle / repeat (with shuffle on, the Queue tab shows the upcoming shuffled playback order)
 - `a` / `f` — add to queue / favorite
 - `A` / `R` — go to album / go to artist
 - `v` — switch artist tabs (Songs / Albums / Singles)

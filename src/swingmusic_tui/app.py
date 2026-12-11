@@ -1068,6 +1068,7 @@ class SwingMusicApp(App):
         self._kitty_sent: dict[tuple[str, int, int], int] = {}
         self._kitty_order: list[tuple[str, int, int]] = []
         self._qnp_cover_key: str = ""
+        self._queue_marker_index: int = -2
         self._pending_key: str = ""
         self._pending_key_time: float = 0.0
         self._last_pushed_trackhash: str = ""
@@ -1202,6 +1203,16 @@ class SwingMusicApp(App):
         return kitty_placeholder(image_id, cols, rows)
 
     def _update_queue_now_playing(self) -> None:
+        # Auto-advance changes the current queue index; rebuild the table so the
+        # ▶ marker (and the shuffled upcoming order) stays in sync.
+        if (
+            self.current_view == "queue"
+            and not self.subview_stack
+            and self.player.index != self._queue_marker_index
+        ):
+            self._render_queue()
+            return
+
         t = self.player.current_track
         cover_w = self.query_one("#qnp-cover", Static)
         title_w = self.query_one("#qnp-title", Static)
@@ -1644,15 +1655,20 @@ class SwingMusicApp(App):
     def _render_queue(self) -> None:
         q = self.last_search_query.strip()
         ql = q.lower()
-        title = f"Queue • Filter: \"{q}\"" if q else f"Now Playing & Queue ({len(self.player.queue)} tracks)"
+        base_title = f"Now Playing & Queue ({len(self.player.queue)} tracks)"
+        if self.player.shuffle:
+            base_title += "  •  [#8c52ff]Shuffled[/]"
+        title = f"Queue • Filter: \"{q}\"" if q else base_title
         self.query_one("#view-title", Static).update(title)
         table = self._reset_table(["#", "Title", "Artist", "Time", "♥"])
         self.current_tracks = list(self.player.queue)
         self.playback_context = list(self.player.queue)
-        for i, t in enumerate(self.player.queue, start=1):
+        self._queue_marker_index = self.player.index
+        display = self.player.queue_display()
+        for pos, (qidx, t) in enumerate(display, start=1):
             if ql and ql not in t.title.lower() and ql not in t.artists.lower() and ql not in t.album.lower():
                 continue
-            marker = "▶" if (i - 1) == self.player.index else str(i)
+            marker = "▶" if qidx == self.player.index else str(pos)
             fav = "♥" if t.is_favorite else ""
             table.add_row(marker, t.title, t.artists, fmt_time(t.duration), fav)
             self.rows_meta.append(("track", t))
@@ -1996,6 +2012,9 @@ class SwingMusicApp(App):
     def action_toggle_shuffle(self) -> None:
         self.cfg.shuffle = self.player.toggle_shuffle()
         self.cfg.save()
+        if self.current_view == "queue" and not self.subview_stack:
+            self._render_queue()
+        self._set_status(f"Shuffle {'on — queue shows shuffled order' if self.player.shuffle else 'off'}")
 
     def action_cycle_repeat(self) -> None:
         self.cfg.repeat = self.player.cycle_repeat()
