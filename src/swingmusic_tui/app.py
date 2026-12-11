@@ -771,9 +771,12 @@ class SwingMusicApp(App):
 
     #queue-now-playing {
         display: none;
-        width: 44;
+        width: 46%;
+        min-width: 44;
+        max-width: 90;
         height: 1fr;
-        padding: 1 2;
+        padding: 0 2;
+        overflow: hidden;
         border-right: solid #2a2d3d;
         background: transparent;
         align: center middle;
@@ -787,7 +790,6 @@ class SwingMusicApp(App):
         width: 100%;
         height: auto;
         content-align: center middle;
-        margin-top: 1;
         background: transparent;
     }
 
@@ -808,34 +810,6 @@ class SwingMusicApp(App):
         content-align: center middle;
         text-align: center;
         color: #b197fc;
-        background: transparent;
-    }
-
-    #qnp-album {
-        width: 100%;
-        height: auto;
-        content-align: center middle;
-        text-align: center;
-        color: #7c829d;
-        background: transparent;
-    }
-
-    #qnp-progress {
-        width: 100%;
-        height: auto;
-        content-align: center middle;
-        text-align: center;
-        margin-top: 1;
-        background: transparent;
-    }
-
-    #qnp-actions {
-        width: 100%;
-        height: auto;
-        content-align: center middle;
-        text-align: center;
-        color: #6c7390;
-        margin-top: 1;
         background: transparent;
     }
 
@@ -994,6 +968,8 @@ class SwingMusicApp(App):
         self._kitty_sent: dict[tuple[str, int, int], int] = {}
         self._kitty_order: list[tuple[str, int, int]] = []
         self._qnp_cover_key: str = ""
+        self._qnp_rendered_size: tuple[int, int] = (0, 0)
+        self._qnp_labels: tuple[str, str] = ("", "")
         self._queue_marker_index: int = -2
         self._list_marker_row: int = -1
         self._row_numbers: dict[int, str] = {}
@@ -1029,9 +1005,6 @@ class SwingMusicApp(App):
                         yield Static("", id="qnp-cover")
                         yield Static("[dim]Nothing playing[/]", id="qnp-title")
                         yield Static("", id="qnp-artist")
-                        yield Static("", id="qnp-album")
-                        yield Static("", id="qnp-progress")
-                        yield Static("Space: Play/Pause  n/p: Skip\nA: Album   R: Artist   f: Fav", id="qnp-actions")
                     yield DataTable(id="content-table", cursor_type="row")
                 yield Static("j/k: Move   h/l: Back/Open   s: Sort   /: Search   Space: Play/Pause   c: Clip   P: Push to Navidrome   Ctrl+p: Pull from Navidrome   ?: Help", id="status-line")
         with Horizontal(id="player-bar"):
@@ -1147,30 +1120,35 @@ class SwingMusicApp(App):
         cover_w = self.query_one("#qnp-cover", Static)
         title_w = self.query_one("#qnp-title", Static)
         artist_w = self.query_one("#qnp-artist", Static)
-        album_w = self.query_one("#qnp-album", Static)
-        prog_w = self.query_one("#qnp-progress", Static)
 
         if t is None:
             if self._qnp_cover_key != "__none__":
                 self._qnp_cover_key = "__none__"
                 cover_w.update(Text("\n\n\n       ♪\n\n\n", style="bold #5c7cfa"))
-            title_w.update("[dim]Nothing playing[/]")
-            artist_w.update("")
-            album_w.update("")
-            prog_w.update(f"[dim]00:00  {'─' * 20}  00:00[/]")
+            if self._qnp_labels != ("[dim]Nothing playing[/]", ""):
+                self._qnp_labels = ("[dim]Nothing playing[/]", "")
+                title_w.update("[dim]Nothing playing[/]")
+                artist_w.update("")
             return
 
         fav = " [#ff6b81]♥[/]" if t.is_favorite else ""
         icon = "[#51cf66]▶[/]" if self.player.is_playing else "[#fcc419]⏸[/]"
-        title = t.title[:30] + ("…" if len(t.title) > 30 else "")
-        artist = t.artists[:34] + ("…" if len(t.artists) > 34 else "")
-        album = t.album[:34] + ("…" if len(t.album) > 34 else "")
-        title_w.update(f"{icon}  [b]{title}[/]{fav}")
-        artist_w.update(artist)
-        album_w.update(album)
-        bar = make_progress_bar(self.player.position, self.player.duration, width=22)
-        prog_w.update(f"[b]{fmt_time(self.player.position)}[/]  [#5c7cfa]{bar}[/]  [dim]{fmt_time(self.player.duration)}[/]")
+        try:
+            label_width = max(12, self.query_one("#queue-now-playing", Vertical).size.width - 4)
+        except Exception:
+            label_width = 24
+        title = t.title[:label_width] + ("…" if len(t.title) > label_width else "")
+        artist = t.artists[:label_width] + ("…" if len(t.artists) > label_width else "")
+        title_text = f"{icon}  [b]{title}[/]{fav}"
+        if (title_text, artist) != self._qnp_labels:
+            self._qnp_labels = (title_text, artist)
+            title_w.update(title_text)
+            artist_w.update(artist)
 
+        cover_size = self._qnp_cover_size()
+        if cover_size != self._qnp_rendered_size:
+            self._qnp_rendered_size = cover_size
+            self._qnp_cover_key = ""
         ckey = t.image or t.albumhash or t.trackhash
         if ckey != self._qnp_cover_key:
             self._qnp_cover_key = ckey
@@ -1197,13 +1175,26 @@ class SwingMusicApp(App):
             pass
         return 2.0
 
-    def _qnp_cover_size(self) -> tuple[int, int]:
-        height = self.size.height
-        cols = 32 if height >= 42 else 28 if height >= 36 else 24 if height >= 31 else 20
+    def _qnp_metrics(self) -> tuple[int, int]:
+        """Largest square cover that fits the now-playing panel."""
+        try:
+            panel = self.query_one("#queue-now-playing", Vertical)
+            width, height = panel.size.width, panel.size.height
+        except Exception:
+            width, height = 0, 0
+        if width < 10 or height < 8:
+            main = max(30, self.size.width - 22)
+            width = int(main * 0.46)
+            height = max(12, self.size.height - 10)
+        avail_w = max(10, width)
+        avail_h = max(6, height - 3)  # title + artist + blank line
         aspect = self._cell_aspect()
-        rows = max(6, min(height - 9, round(cols / aspect)))
-        cols = max(10, round(rows * aspect))
+        rows = max(6, min(avail_h, int(avail_w / aspect)))
+        cols = max(10, int(rows * aspect))
         return cols, rows
+
+    def _qnp_cover_size(self) -> tuple[int, int]:
+        return self._qnp_metrics()
 
     def _show_qnp_cover(self, ckey: str, raw: bytes) -> None:
         if self._qnp_cover_key != ckey:
@@ -1262,6 +1253,14 @@ class SwingMusicApp(App):
 
     def _set_status(self, msg: str) -> None:
         self.query_one("#status-line", Static).update(msg)
+
+    def on_resize(self, event: events.Resize) -> None:
+        if self.current_view == "queue" and not self.subview_stack:
+            self._qnp_cover_key = ""
+            try:
+                self._render_queue()
+            except Exception:
+                pass
 
     def _is_current_track(self, track: Track) -> bool:
         current = self.player.current_track
