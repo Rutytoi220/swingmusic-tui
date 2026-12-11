@@ -1256,7 +1256,18 @@ class SwingMusicApp(App):
 
     def on_resize(self, event: events.Resize) -> None:
         if self.current_view == "queue" and not self.subview_stack:
-            self._qnp_cover_key = ""
+            # Drop the cover's intrinsic width so the panel can shrink back to
+            # its percentage width, then re-render once the new layout settles.
+            try:
+                self.query_one("#qnp-cover", Static).update("")
+                self._qnp_cover_key = ""
+                self._qnp_rendered_size = (0, 0)
+            except Exception:
+                pass
+            self.call_after_refresh(self._queue_after_resize)
+
+    def _queue_after_resize(self) -> None:
+        if self.current_view == "queue" and not self.subview_stack:
             try:
                 self._render_queue()
             except Exception:
