@@ -382,10 +382,52 @@ class ClipCoverRenderer:
         entry = clips.get(key)
         if entry is not None:
             return entry
-        results = clips.search(f"{track.artists} {track.title}")
+
+        title = track.title or ""
+        artists = track.artists or ""
+        duration = float(getattr(track, "duration", 0) or 0)
+        results = clips.rank(
+            clips.search(f"{artists} {clips.clean_title(title)}", limit=10),
+            title,
+            artists,
+            duration,
+        )
+        # If nothing looks like a real music video, widen the search once.
+        if results and clips.score_result(results[0], title, artists, duration) < 1.0:
+            extra = clips.search(f"{artists} {clips.clean_title(title)} official video", limit=10)
+            seen = {r.video_id for r in results}
+            results = clips.rank(
+                results + [r for r in extra if r.video_id not in seen],
+                title,
+                artists,
+                duration,
+            )
         if not results:
             return None
-        best = results[0]
+
+        # Prefer the first result that is not a static album-cover upload. The
+        # stream is resolved here anyway, so the check costs two quick frames.
+        best: clips.ClipResult | None = None
+        for candidate in results[:4]:
+            if self._stop.is_set():
+                return None
+            self._set_status(f"Checking clip: {candidate.title[:48]}")
+            try:
+                stream = clips.resolve_stream(candidate.url)
+            except Exception:
+                continue
+            span = duration or float(candidate.duration or 0)
+            if clips.looks_static(stream, span):
+                continue
+            best = candidate
+            self._stream = stream
+            self._stream_url = candidate.url
+            self._stream_at = time.monotonic()
+            self._aspect = clips.probe_aspect(stream)
+            break
+        if best is None:
+            best = results[0]
+
         entry = clips.ClipEntry(
             url=best.url,
             title=best.title,
@@ -774,13 +816,17 @@ class ClipCoverRenderer:
             return
         self._searching = True
         self._set_status("Searching YouTube…")
-        query = f"{track.artists} {track.title}"
+        query = f"{track.artists} {clips.clean_title(track.title)}"
         threading.Thread(
-            target=self._search_then_pick, args=(query,), name="swtui-clip-search", daemon=True
+            target=self._search_then_pick,
+            args=(query, track.title, track.artists, float(track.duration or 0)),
+            name="swtui-clip-search",
+            daemon=True,
         ).start()
 
-    def _search_then_pick(self, query: str) -> None:
-        results = clips.search(query)
+    def _search_then_pick(self, query: str, title: str, artists: str, duration: float) -> None:
+        # Ranked best-first so the picker leads with actual music videos.
+        results = clips.rank(clips.search(query, limit=10), title, artists, duration)
         self._post(self._open_results, results, query)
 
     def _open_results(self, results: list["clips.ClipResult"], query: str) -> None:

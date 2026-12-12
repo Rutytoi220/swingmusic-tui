@@ -160,5 +160,59 @@ class LayoutGridTests(unittest.TestCase):
         self.assertLess(cols, 60)
 
 
+class RankingTests(unittest.TestCase):
+    def _r(self, vid, title, channel="", duration=252.0):
+        return clips.ClipResult(video_id=vid, title=title, channel=channel, duration=duration)
+
+    def test_music_video_beats_official_audio(self) -> None:
+        results = [
+            self._r("aaaaaaaaaaa", "Business", "EminemMusic"),
+            self._r("bbbbbbbbbbb", "Eminem - Business [Music Video]", "UrbanicProductions", 258),
+            self._r("ccccccccccc", "Eminem - Business (HQ AUDIO)", "Cybacorstore", 256),
+        ]
+        ranked = clips.rank(results, "Business", "Eminem", 252.0)
+        self.assertEqual(ranked[0].video_id, "bbbbbbbbbbb")
+        self.assertEqual(ranked[-1].video_id, "ccccccccccc")
+
+    def test_topic_channels_and_lyrics_are_demoted(self) -> None:
+        results = [
+            self._r("aaaaaaaaaaa", "Song (Lyrics)", "LyricsZone"),
+            self._r("bbbbbbbbbbb", "Song", "Artist - Topic"),
+            self._r("ccccccccccc", "Song", "Artist"),
+        ]
+        ranked = clips.rank(results, "Song", "Artist", 200.0)
+        self.assertEqual(ranked[0].video_id, "ccccccccccc")
+
+    def test_duration_mismatch_is_penalised(self) -> None:
+        results = [
+            self._r("aaaaaaaaaaa", "Song", "Chan", 900.0),
+            self._r("bbbbbbbbbbb", "Song", "Chan", 201.0),
+        ]
+        ranked = clips.rank(results, "Song", "Artist", 200.0)
+        self.assertEqual(ranked[0].video_id, "bbbbbbbbbbb")
+
+    def test_clean_title_strips_noise(self) -> None:
+        self.assertEqual(clips.clean_title("Business (Album Version)"), "Business")
+        self.assertEqual(clips.clean_title("Song [Explicit]"), "Song")
+        self.assertEqual(clips.clean_title("Song (feat. Someone)"), "Song (feat. Someone)")
+
+
+class StaticDetectionTests(unittest.TestCase):
+    def test_identical_frames_are_static(self) -> None:
+        frame = bytes(64 * 64)
+        with mock.patch.object(clips, "_frame", side_effect=[frame, frame]):
+            self.assertTrue(clips.looks_static("url", 200.0))
+
+    def test_changing_frames_are_not_static(self) -> None:
+        a = bytes(64 * 64)
+        b = bytes([200]) * (64 * 64)
+        with mock.patch.object(clips, "_frame", side_effect=[a, b]):
+            self.assertFalse(clips.looks_static("url", 200.0))
+
+    def test_unknown_when_frames_unavailable(self) -> None:
+        with mock.patch.object(clips, "_frame", return_value=None):
+            self.assertIsNone(clips.looks_static("url", 200.0))
+
+
 if __name__ == "__main__":
     unittest.main()

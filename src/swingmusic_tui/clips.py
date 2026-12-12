@@ -235,3 +235,139 @@ def probe_aspect(stream_url: str) -> float | None:
 def format_offset(seconds: float) -> str:
     sign = "+" if seconds >= 0 else "−"
     return f"{sign}{abs(seconds):.1f}s"
+
+
+# Noise in track titles that hurts YouTube search on music-video uploads.
+_TITLE_NOISE_RE = re.compile(
+    r"[\(\[\{][^\)\]\}]*?\b(?:remaster(?:ed)?|explicit|album version|deluxe|"
+    r"mono|stereo|clean|edit)\b[^\)\]\}]*?[\)\]\}]",
+    re.IGNORECASE,
+)
+
+
+def clean_title(title: str) -> str:
+    """Strip brackets like "(Album Version)"/"[Explicit]" from a track title."""
+    return clean_query(_TITLE_NOISE_RE.sub(" ", title or ""))
+
+
+def score_result(
+    result: ClipResult,
+    title: str = "",
+    artists: str = "",
+    duration: float = 0.0,
+) -> float:
+    """Heuristic score: real music videos beat static/lyric/audio uploads.
+
+    YouTube searches for a song are full of "Official Audio", lyric videos and
+    auto-generated "Artist - Topic" uploads that show a static album cover for
+    the whole track. Those are demoted; uploads that advertise a video win.
+    """
+    t = (result.title or "").lower()
+    ch = (result.channel or "").lower()
+    score = 0.0
+
+    if "official music video" in t or "official video" in t:
+        score += 4.0
+    elif "music video" in t or "[video]" in t or "(video)" in t or "videoclip" in t:
+        score += 3.0
+    if "vevo" in t or ch.rstrip().endswith("vevo"):
+        score += 2.0
+    if "official" in t or "official" in ch:
+        score += 1.0
+
+    # Left channel qualifies too ("ArtistVEVO" often has no "- Topic").
+    if "topic" in ch:
+        score -= 5.0  # auto-generated art tracks
+    for word, penalty in (
+        ("lyric", -4.0),
+        ("audio", -4.0),
+        ("visuali", -4.0),  # visualizer / visualiser
+        ("album cover", -4.0),
+        ("art track", -4.0),
+        ("slideshow", -3.0),
+        ("wallpaper", -3.0),
+        ("static", -3.0),
+        ("1 hour", -5.0),
+        ("full album", -5.0),
+    ):
+        if word in t:
+            score += penalty
+
+    if "slowed" in t or "reverb" in t or "nightcore" in t or "8d" in t:
+        score -= 3.0
+    if "cover" in t and artists and artists.split(",")[0].strip().lower() not in ch:
+        score -= 2.0  # someone else's cover version
+    if "live" in t and "live" not in title.lower():
+        score -= 2.0
+
+    # Length is a strong signal: official audio and MVs match the track length,
+    # while full-album uploads and concert rips do not.
+    if duration > 0 and result.duration > 0:
+        diff = abs(result.duration - duration)
+        if diff <= 15:
+            score += 2.0
+        elif diff <= 40:
+            score += 1.0
+        elif diff > 150:
+            score -= 3.0
+    return score
+
+
+def rank(
+    results: list[ClipResult],
+    title: str = "",
+    artists: str = "",
+    duration: float = 0.0,
+) -> list[ClipResult]:
+    """Reorder search results best-first for use as a clip."""
+    scored = [
+        (score_result(r, title, artists, duration), i, r) for i, r in enumerate(results)
+    ]
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [r for _s, _i, r in scored]
+
+
+def _frame(stream: str, at: float, size: int = 64) -> bytes | None:
+    """Grab one small grayscale frame at ``at`` seconds (None on failure)."""
+    cmd = [
+        "ffmpeg",
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-ss",
+        f"{max(0.0, at):.3f}",
+        "-i",
+        stream,
+        "-frames:v",
+        "1",
+        "-vf",
+        f"scale={size}:{size},format=gray",
+        "-f",
+        "rawvideo",
+        "pipe:1",
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=20)
+    except Exception:
+        return None
+    data = proc.stdout or b""
+    if proc.returncode != 0 or len(data) < size * size:
+        return None
+    return data[: size * size]
+
+
+def looks_static(stream: str, duration: float) -> bool | None:
+    """True when the stream barely changes between two distant points.
+
+    Detects "song + static album cover" uploads (official audio, art tracks).
+    Returns None when the frames could not be sampled, so callers don't reject
+    a video they couldn't check.
+    """
+    span = duration if duration and duration > 20 else 120.0
+    a = _frame(stream, span * 0.25)
+    b = _frame(stream, span * 0.7)
+    if a is None or b is None:
+        return None
+    diff = sum(abs(x - y) for x, y in zip(a, b)) / len(a)
+    return diff < 2.0

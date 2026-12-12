@@ -218,8 +218,12 @@ Keys while the clip is on:
 - `Space`, `n` / `p`, `[` / `]` — pause, skip and seek as usual
 
 The first time a track is opened the best search result is used automatically;
-`clips.json` remembers your choice. Clips need `yt-dlp` and `ffmpeg` installed,
-and only work in a terminal that supports the kitty graphics protocol.
+`clips.json` remembers your choice. Searches prefer real music videos: uploads
+that only show a static album cover (official audio, lyric videos, YouTube's
+auto-generated "Artist - Topic" tracks) are ranked down, and the chosen video
+is verified by comparing two frames — if it never changes, the next candidate
+is tried. Clips need `yt-dlp` and `ffmpeg` installed, and only work in a
+terminal that supports the kitty graphics protocol.
 
 If YouTube asks yt-dlp to sign in (bot check), export browser cookies in
 Netscape format to `~/.config/swingmusic-tui/cookies.txt`; they are picked up
