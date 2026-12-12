@@ -48,6 +48,21 @@ class ClipCacheTests(unittest.TestCase):
         self.path.write_text(json.dumps({"a": {"title": "x"}}), encoding="utf-8")
         self.assertIsNone(clips.get("a"))
 
+    def test_verified_flag_round_trip_and_legacy_default(self) -> None:
+        clips.put("a", clips.ClipEntry(url="https://youtu.be/aaaaaaaaaaa", verified=True))
+        self.assertTrue(clips.get("a").verified)
+        # Legacy entries (saved before the flag existed) read as unverified.
+        self.path.write_text(
+            json.dumps({"b": {"url": "https://youtu.be/bbbbbbbbbbb"}}), encoding="utf-8"
+        )
+        self.assertFalse(clips.get("b").verified)
+
+    def test_remove(self) -> None:
+        clips.put("a", clips.ClipEntry(url="https://youtu.be/aaaaaaaaaaa"))
+        clips.remove("a")
+        self.assertIsNone(clips.get("a"))
+        clips.remove("missing")  # no-op, must not raise
+
 
 class UrlParsingTests(unittest.TestCase):
     def test_video_id_extraction(self) -> None:

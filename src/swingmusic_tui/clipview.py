@@ -379,13 +379,31 @@ class ClipCoverRenderer:
 
     def _lookup(self, track: Track) -> clips.ClipEntry | None:
         key = self._key(track)
+        duration = float(getattr(track, "duration", 0) or 0)
         entry = clips.get(key)
         if entry is not None:
-            return entry
+            if entry.verified:
+                return entry
+            # Older caches (and pre-ranking choices) were never checked, and
+            # may point at a static album-cover upload: verify once.
+            try:
+                stream = clips.resolve_stream(entry.url)
+            except Exception:
+                stream = None
+            if stream is not None:
+                self._set_status(f"Checking clip: {entry.title[:48]}")
+            if stream is None or not clips.looks_static(stream, duration):
+                entry.verified = True
+                clips.put(key, entry)
+                if stream is not None:
+                    self._stream = stream
+                    self._stream_url = entry.url
+                    self._stream_at = time.monotonic()
+                return entry
+            clips.remove(key)  # static image: drop it and search again
 
         title = track.title or ""
         artists = track.artists or ""
-        duration = float(getattr(track, "duration", 0) or 0)
         results = clips.rank(
             clips.search(f"{artists} {clips.clean_title(title)}", limit=10),
             title,
@@ -433,6 +451,9 @@ class ClipCoverRenderer:
             title=best.title,
             offset=0.0,
             video_id=best.video_id,
+            # The motion check either passed, or every candidate was static —
+            # either way there is nothing better to try, so don't re-search.
+            verified=True,
         )
         clips.put(key, entry)
         return entry
@@ -798,6 +819,7 @@ class ClipCoverRenderer:
         self._restart.set()
 
     def set_entry(self, entry: clips.ClipEntry) -> None:
+        entry.verified = True  # a manual pick always wins over the auto search
         self._entry = entry
         self._offset = entry.offset
         self._stream = None

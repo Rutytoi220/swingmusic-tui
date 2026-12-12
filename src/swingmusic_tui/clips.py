@@ -41,6 +41,10 @@ class ClipEntry:
     title: str = ""
     offset: float = 0.0
     video_id: str = ""
+    # True once the video has been checked to be a real (moving) video, or was
+    # picked by the user. Entries saved by older versions lack it and get
+    # verified once on first play.
+    verified: bool = False
 
 
 def available() -> bool:
@@ -84,6 +88,7 @@ def get(key: str) -> ClipEntry | None:
         title=str(raw.get("title") or ""),
         offset=offset,
         video_id=str(raw.get("video_id") or ""),
+        verified=bool(raw.get("verified") or False),
     )
 
 
@@ -91,6 +96,13 @@ def put(key: str, entry: ClipEntry) -> None:
     data = _read_cache()
     data[key] = asdict(entry)
     _write_cache(data)
+
+
+def remove(key: str) -> None:
+    """Forget a cached clip choice (used when it turns out to be a static image)."""
+    data = _read_cache()
+    if data.pop(key, None) is not None:
+        _write_cache(data)
 
 
 def video_id_from_url(url: str) -> str:
