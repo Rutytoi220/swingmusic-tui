@@ -708,6 +708,7 @@ class ClipCoverRenderer:
                     )
                 except Exception as exc:
                     self._log(f"resolve failed: {exc}")
+                    clips.forget_stream(self._entry.url)
                     self._stream = None
                     self._set_status(f"Clip unavailable: {exc}")
                     stop.wait(4.0)
@@ -779,6 +780,7 @@ class ClipCoverRenderer:
                         err = self._read_stderr(proc)
                         self._fail_streak += 1
                         self._seek_mode = 1 - self._seek_mode
+                        clips.forget_stream(self._entry.url if self._entry else "")
                         self._stream = None  # force a fresh resolve next time
                         self._set_status(f"Clip failed: {err or 'ffmpeg produced no frame'}")
                         stop.wait(0.5 if self._fail_streak < 3 else 6.0)
@@ -852,6 +854,9 @@ class ClipCoverRenderer:
                             self._log(f"no frame: {err_text or 'ffmpeg produced nothing'}")
                             self._fail_streak += 1
                             self._seek_mode = 1 - self._seek_mode
+                            if self._entry is not None:
+                                clips.forget_stream(self._entry.url)
+                                self._log(f"forgot stream for {self._entry.url[-11:]}")
                             self._stream = None  # force a fresh resolve next time
                             self._set_status(
                                 f"Clip failed: {err_text or 'ffmpeg produced no frame'}"

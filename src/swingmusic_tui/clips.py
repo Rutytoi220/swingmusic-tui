@@ -175,7 +175,13 @@ def search(query: str, limit: int = 6) -> list[ClipResult]:
 
 _STREAM_CACHE: dict[str, tuple[str, float]] = {}
 _STREAM_LOCK = threading.Lock()
-STREAM_TTL = 600.0  # googlevideo URLs are good for hours; be conservative
+STREAM_TTL = 300.0  # short enough that an expired/rejected URL is renewed
+
+
+def forget_stream(url: str) -> None:
+    """Drop a memoised stream URL (it was rejected or has gone stale)."""
+    with _STREAM_LOCK:
+        _STREAM_CACHE.pop(url, None)
 
 
 def resolve_stream(url: str) -> str:
