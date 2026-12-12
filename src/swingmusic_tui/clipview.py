@@ -611,6 +611,12 @@ class ClipCoverRenderer:
                 self._proc = None
                 return
 
+            # If ffmpeg opens the stream but never delivers a frame, kill it so
+            # the blocked read below can't wedge the renderer forever.
+            watchdog = threading.Timer(8.0, self._kill, args=(proc,))
+            watchdog.daemon = True
+            watchdog.start()
+
             try:
                 assert proc.stdout is not None
                 if self.player.is_paused:
@@ -626,6 +632,7 @@ class ClipCoverRenderer:
                         stop.wait(0.5 if self._fail_streak < 3 else 6.0)
                         continue
                     self._fail_streak = 0
+                    watchdog.cancel()
                     try:
                         png = self._encode(buf, frame_w, frame_h)
                     except Exception as exc:
@@ -707,6 +714,7 @@ class ClipCoverRenderer:
                         # and the clip stays aligned with the song. Cap the
                         # retries so jittery startup times can't loop forever.
                         first_frame = False
+                        watchdog.cancel()
                         self._fail_streak = 0
                         lag = time.monotonic() - spawned_at
                         applied = self._lag
@@ -730,6 +738,7 @@ class ClipCoverRenderer:
                     self._set_status("Clip ended")
                     stop.wait(2.0)
             finally:
+                watchdog.cancel()
                 self._kill(proc)
                 if self._proc is proc:
                     self._proc = None
