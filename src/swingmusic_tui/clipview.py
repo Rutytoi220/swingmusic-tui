@@ -17,6 +17,7 @@ import io
 import subprocess
 import threading
 import time
+from pathlib import Path
 
 from textual import events
 from textual.app import ComposeResult
@@ -275,6 +276,8 @@ class ClipIntroService:
         self._presynced: str = ""
         self._handover: float = 0.0
         self._arm_until: float = 0.0
+        self._prefetching: bool = False
+        self._log_path = Path.home() / ".config" / "swingmusic-tui" / "clip-intro.log"
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._audio: subprocess.Popen[bytes] | None = None
@@ -284,6 +287,12 @@ class ClipIntroService:
     def start(self) -> None:
         if self._thread is not None:
             return
+        try:
+            self._log_path.parent.mkdir(parents=True, exist_ok=True)
+            self._log_path.write_text("", encoding="utf-8")
+        except Exception:
+            pass
+        self._log(f"service start (mode={self.mode})")
         self._stop.clear()
         self._thread = threading.Thread(
             target=self._loop, name="swtui-clip-intro", daemon=True
@@ -296,6 +305,21 @@ class ClipIntroService:
         if self._thread is not None:
             self._thread.join(timeout=1.5)
             self._thread = None
+
+    def _log(self, message: str) -> None:
+        """Append a line to clip-intro.log (small, overwritten each run)."""
+        try:
+            stamp = time.strftime("%H:%M:%S")
+            with open(self._log_path, "a", encoding="utf-8") as handle:
+                handle.write(f"{stamp} {message}\n")
+        except Exception:
+            pass
+
+    def _status(self, message: str) -> None:
+        try:
+            self.app.call_from_thread(self.app._set_status, message)
+        except Exception:
+            pass
 
     def elapsed(self) -> float | None:
         """Seconds into the intro while it plays, else None."""
@@ -320,7 +344,11 @@ class ClipIntroService:
         while not self._stop.is_set():
             try:
                 self._tick()
-            except Exception:
+            except Exception as exc:
+                import traceback
+
+                self._log(f"tick error: {type(exc).__name__}: {exc}")
+                self._log(traceback.format_exc())
                 self.active = False
                 self._kill_audio()
             self._stop.wait(0.15)
@@ -337,6 +365,10 @@ class ClipIntroService:
             self._presynced = ""
             self._armed = False
             self._arm_until = time.monotonic() + 2.5
+            self._log(
+                f"track {key} pos={self.player.position:.2f} "
+                f"playing={self.player.is_playing} paused={self.player.is_paused}"
+            )
         # Arm for a track that is just starting from the beginning. Retried for
         # a moment because the player may not have flipped is_playing yet.
         if (
@@ -349,9 +381,11 @@ class ClipIntroService:
             and not self.player.is_paused
         ):
             self._armed = True
+            self._log("armed for intro")
         if self._armed and not self.active:
             if not self._mode_allows():
                 self._armed = False
+                self._log(f"intro skipped: mode {self.mode} not allowed (clip off)")
             else:
                 self._play_intro(key, track)
                 return
@@ -374,8 +408,23 @@ class ClipIntroService:
         entry = clips.get(key)
         if entry is not None and entry.verified and entry.synced:
             return
-        song_url, song_headers = self.app.clip_song_source(upcoming)
-        clips.prepare_entry(upcoming, song_url, song_headers)
+        if self._prefetching:
+            return
+        # Never block the tick loop: it has to react within a couple of seconds
+        # when the next track starts.
+        self._prefetching = True
+
+        def worker() -> None:
+            try:
+                song_url, song_headers = self.app.clip_song_source(upcoming)
+                clips.prepare_entry(upcoming, song_url, song_headers)
+                self._log(f"prefetched {key}")
+            except Exception as exc:  # pragma: no cover - best effort
+                self._log(f"prefetch failed: {exc}")
+            finally:
+                self._prefetching = False
+
+        threading.Thread(target=worker, name="swtui-clip-prefetch", daemon=True).start()
 
     def _next_track(self):
         """The track that will play next (queue order, shuffle aware)."""
@@ -402,11 +451,13 @@ class ClipIntroService:
         song_url, song_headers = self.app.clip_song_source(track)
         entry = clips.prepare_entry(track, song_url, song_headers)
         if entry is None:
+            self._log("intro skipped: no clip found")
             self._resume(key, 0.0)
             return
         try:
             stream = clips.resolve_stream(entry.url)
-        except Exception:
+        except Exception as exc:
+            self._log(f"intro skipped: cannot open the clip ({exc})")
             self._resume(key, 0.0)
             return
 
@@ -416,6 +467,11 @@ class ClipIntroService:
         # picks up exactly where the clip left off.
         target = float(getattr(self.app.cfg, "clip_intro_seconds", 10) or 10)
         duration, self._handover = intro_span(float(entry.offset), target, self.MIN_INTRO)
+        self._log(
+            f"intro start: clip 0..{duration:.1f}s, handover at {self._handover:.1f}s "
+            f"(offset {entry.offset})"
+        )
+        self._status(f"Clip intro: {duration:.0f}s, then the song")
         self.duration = duration
         self.started_at = time.monotonic()
         self.active = True
@@ -456,6 +512,8 @@ class ClipIntroService:
                 break
             self._stop.wait(0.05)
 
+        self._log("intro end")
+        self._status(f"Song continues from {self._handover:.0f}s")
         self._kill_audio()
         self._resume(key, self._handover)
         self.active = False
