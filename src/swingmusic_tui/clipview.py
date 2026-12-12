@@ -235,6 +235,176 @@ class ClipUrlModal(ModalScreen["str | None"]):
         self.dismiss(value or None)
 
 
+class ClipIntroService:
+    """Plays the video's intro (with its own audio) when a track starts.
+
+    Music videos often begin with a lead-in before the music starts; the sync
+    offset is exactly that lead-in length (``video_time = song_position +
+    offset``). With this service enabled the song is held at 0:00 while the
+    clip's intro plays — the clip's audio from 0:00 to the offset, plus the
+    video frames when the cover clip is on — and then the downloaded song
+    starts at 0:00 with the clip muted and locked to it.
+    """
+
+    MIN_INTRO = 3.0  # don't bother for tiny lead-ins
+
+    def __init__(self, app) -> None:
+        self.app = app
+        self.player: AudioPlayer = app.player
+        self.mode: str = "off"  # off | clip | on
+        self.active: bool = False
+        self.started_at: float = 0.0
+        self.duration: float = 0.0
+        self._key: str = ""
+        self._armed: bool = False
+        self._done: set[str] = set()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._audio: subprocess.Popen[bytes] | None = None
+
+    # -- lifecycle ------------------------------------------------------
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._loop, name="swtui-clip-intro", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._kill_audio()
+        if self._thread is not None:
+            self._thread.join(timeout=1.5)
+            self._thread = None
+
+    def elapsed(self) -> float | None:
+        """Seconds into the intro while it plays, else None."""
+        if not self.active:
+            return None
+        return time.monotonic() - self.started_at
+
+    # -- helpers --------------------------------------------------------
+
+    def _kill_audio(self) -> None:
+        proc, self._audio = self._audio, None
+        ClipCoverRenderer._kill(proc)
+
+    def _mode_allows(self) -> bool:
+        if self.mode == "on":
+            return True
+        if self.mode == "clip":
+            return self.app.clip_renderer.on
+        return False
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self._tick()
+            except Exception:
+                self.active = False
+                self._kill_audio()
+            self._stop.wait(0.15)
+
+    def _tick(self) -> None:
+        track = self.player.current_track
+        if track is None:
+            self._key = ""
+            self._armed = False
+            return
+        key = track.trackhash or f"{track.artists} - {track.title}"
+        if key != self._key:
+            self._key = key
+            # Arm only for a track that is just starting from the beginning.
+            self._armed = (
+                key not in self._done
+                and self.player.position <= 1.5
+                and self.player.is_playing
+                and not self.player.is_paused
+            )
+        if not self._armed or self.active:
+            return
+        if not self._mode_allows():
+            self._armed = False
+            return
+        entry = clips.get(key)
+        if entry is None or entry.offset < self.MIN_INTRO:
+            self._armed = False
+            return
+        self._play_intro(key, entry)
+
+    def _play_intro(self, key: str, entry: "clips.ClipEntry") -> None:
+        self._armed = False
+        self._done.add(key)
+        self.player.pause()
+        try:
+            stream = clips.resolve_stream(entry.url)
+        except Exception:
+            self.player.play()
+            return
+
+        duration = float(entry.offset)
+        self.duration = duration
+        self.started_at = time.monotonic()
+        self.active = True
+        self._bump_renderer()
+        try:
+            cmd = [
+                "ffplay",
+                "-nodisp",
+                "-autoexit",
+                "-loglevel",
+                "quiet",
+                "-ss",
+                "0",
+                "-t",
+                f"{duration + 0.15:.3f}",
+                stream,
+            ]
+            self._audio = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            self._audio = None
+
+        # Wait for the intro to finish (or the user to do something else).
+        while not self._stop.is_set():
+            if time.monotonic() - self.started_at >= duration:
+                break
+            if self.player.current_track is None:
+                break
+            cur_key = (
+                self.player.current_track.trackhash
+                or f"{self.player.current_track.artists} - {self.player.current_track.title}"
+            )
+            if cur_key != key:
+                break
+            self._stop.wait(0.05)
+
+        self._kill_audio()
+        same_track = False
+        if self.player.current_track is not None:
+            cur = self.player.current_track
+            cur_key = cur.trackhash or f"{cur.artists} - {cur.title}"
+            same_track = cur_key == key
+        if same_track:  # don't yank a track the user already skipped to
+            self.player.set_position(0.0)
+            self.player.play()
+        self.active = False
+        self._bump_renderer()
+
+    def _bump_renderer(self) -> None:
+        try:
+            self.app.clip_renderer.bump()
+        except Exception:
+            pass
+
+
 class ClipCoverRenderer:
     """Background thread drawing the track's clip into the ``#qnp-cover`` panel.
 
@@ -396,6 +566,26 @@ class ClipCoverRenderer:
             return pos
         # Clamp so a stalled backend can't make the clip run away.
         return pos + min(now - self._pos_at, 1.5)
+
+    def _intro_elapsed(self) -> float | None:
+        intro = getattr(self.app, "clip_intro", None)
+        if intro is None:
+            return None
+        try:
+            return intro.elapsed()
+        except Exception:
+            return None
+
+    def _video_target(self) -> float:
+        """Where the video should be right now, in video time."""
+        elapsed = self._intro_elapsed()
+        if elapsed is not None:
+            return elapsed  # intro: follow the wall clock, the song is held
+        return self._song_position() + self._offset
+
+    def bump(self) -> None:
+        """Ask the pump to restart (used when the intro starts/ends)."""
+        self._restart.set()
 
     @staticmethod
     def _key(track: Track) -> str:
@@ -681,10 +871,12 @@ class ClipCoverRenderer:
             if restart.is_set() or stop.is_set():
                 continue
 
-            start = max(0.0, self._song_position() + self._offset)
+            intro_on = self._intro_elapsed() is not None
+            still = self.player.is_paused and not intro_on
+            start = max(0.0, self._video_target())
             stream_start = max(0.0, start + self._lag)
             # Video time of the first decoded frame (what -ss seeks to).
-            video_start = start if self.player.is_paused else stream_start
+            video_start = start if still else stream_start
             try:
                 spawned_at = time.monotonic()
                 proc = self._spawn(stream, video_start, frame_w, frame_h)
@@ -706,7 +898,7 @@ class ClipCoverRenderer:
 
             try:
                 assert proc.stdout is not None
-                if self.player.is_paused:
+                if still:
                     # Paused: decode one frame at the song position and hold it.
                     frame_bytes = frame_w * frame_h * 3
                     buf = proc.stdout.read(frame_bytes)
@@ -746,7 +938,7 @@ class ClipCoverRenderer:
                         stop.wait(0.2)
                     continue
 
-                self._set_status("Playing")
+                self._set_status("Intro" if intro_on else "Playing")
                 frame_idx = 0
                 frame_bytes = frame_w * frame_h * 3
                 first_frame = True
@@ -755,7 +947,8 @@ class ClipCoverRenderer:
                 while not stop.is_set():
                     if restart.is_set():
                         break
-                    if not (self.player.is_playing and not self.player.is_paused):
+                    in_intro = self._intro_elapsed() is not None
+                    if not in_intro and not (self.player.is_playing and not self.player.is_paused):
                         break
                     if self.player.current_track is not self._track:
                         break
@@ -768,7 +961,7 @@ class ClipCoverRenderer:
                     # clock: compare the timestamp of the next frame with where
                     # the song should be and hold or drop frames to stay locked.
                     err = (video_start + frame_idx / FPS) - (
-                        self._song_position() + self._offset + self._display_lag
+                        self._video_target() + self._display_lag
                     )
                     self._last_err = err
                     if err > 1.2 or err < -1.2:

@@ -222,6 +222,24 @@ Keys while the clip is on:
 - `C` — search again and pick from the YouTube results
 - `u` — paste a specific YouTube URL
 - `Space`, `n` / `p`, `[` / `]` — pause, skip and seek as usual
+- `i` — settings
+
+### Clip intro
+
+Music videos usually open with a short lead-in before the music starts — that
+lead-in is exactly the sync offset. Press `i` and pick how it should play when
+a track starts:
+
+- **Off** — start as before (the clip jumps straight to the music).
+- **Only when the clip is on** — hold the song at 0:00, play the video's intro
+  from 0:00 with its own audio while the cover shows it, then mute the clip and
+  start the downloaded song in sync.
+- **Always** — same, even when the clip overlay is off (audio only).
+
+The song waits at 0:00 during the intro, so nothing is skipped; when the intro
+ends the clip is already at the offset and stays locked. Intros shorter than
+3 s (or tracks with no offset) are skipped. The choice is saved in
+`config.json` as `clip_intro` (`off` / `clip` / `on`).
 
 The first time a track is opened the best search result is used automatically;
 `clips.json` remembers your choice. Searches prefer real music videos: uploads

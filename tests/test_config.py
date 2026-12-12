@@ -82,3 +82,27 @@ class TestConfigSections(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ClipIntroConfigTests(unittest.TestCase):
+    def test_default_off(self) -> None:
+        from swingmusic_tui.config import AppConfig
+
+        self.assertEqual(AppConfig().clip_intro, "off")
+
+    def test_round_trips_through_save(self) -> None:
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        from swingmusic_tui import config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            with mock.patch.object(config, "CONFIG_FILE", path):
+                cfg = config.AppConfig()
+                cfg.clip_intro = "on"
+                cfg.save()
+                self.assertEqual(json.loads(path.read_text())["clip_intro"], "on")
+                self.assertEqual(config.AppConfig.load().clip_intro, "on")

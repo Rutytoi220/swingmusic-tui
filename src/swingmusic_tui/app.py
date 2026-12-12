@@ -30,7 +30,7 @@ from .api import (
     Track,
     sort_tracks,
 )
-from .clipview import CLIP_IMAGE_IDS, ClipCoverRenderer
+from .clipview import CLIP_IMAGE_IDS, ClipCoverRenderer, ClipIntroService
 from .clips import available as clips_available
 from .config import AppConfig
 from .graphics import (
@@ -320,6 +320,93 @@ class SortModal(ModalScreen[str | None]):
             lv.action_select_cursor()
 
 
+CLIP_INTRO_MODES = [
+    ("off", "Off"),
+    ("clip", "Only when the clip is on"),
+    ("on", "Always"),
+]
+
+
+class SettingsModal(ModalScreen[None]):
+    """Minimal settings screen (currently: playing the clip's intro)."""
+
+    CSS = """
+    SettingsModal {
+        align: center middle;
+        background: rgba(8, 9, 14, 0.75);
+    }
+    #settings-box {
+        width: 52;
+        height: auto;
+        padding: 1 2;
+        background: #161822;
+        border: round #8c52ff;
+    }
+    #settings-title {
+        text-style: bold;
+        color: #eef0f7;
+        margin-bottom: 1;
+    }
+    #settings-list {
+        height: auto;
+        max-height: 14;
+        background: #161822;
+    }
+    #settings-hint {
+        color: #858ba3;
+        margin-top: 1;
+    }
+    """
+
+    def __init__(self, cfg: AppConfig) -> None:
+        super().__init__()
+        self.cfg = cfg
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="settings-box"):
+            yield Static("⚙  Settings", id="settings-title")
+            items = []
+            for key, label in CLIP_INTRO_MODES:
+                prefix = "● " if key == self.cfg.clip_intro else "  "
+                items.append(
+                    ListItem(Label(f"{prefix}See clip intro: {label}"), id=f"intro-{key}")
+                )
+            yield ListView(*items, id="settings-list")
+            yield Static("j/k: Move   Enter/l: Apply   Esc/q: Close", id="settings-hint")
+
+    def on_mount(self) -> None:
+        lv = self.query_one("#settings-list", ListView)
+        lv.focus()
+        for idx, (key, _) in enumerate(CLIP_INTRO_MODES):
+            if key == self.cfg.clip_intro:
+                lv.index = idx
+                break
+
+    def on_list_view_selected(self, event: ListView.Selected) -> None:
+        if event.item.id and event.item.id.startswith("intro-"):
+            self.cfg.clip_intro = event.item.id[6:]
+            try:
+                self.cfg.save()
+            except Exception:
+                pass
+            self.dismiss(None)
+
+    def on_key(self, event: events.Key) -> None:
+        lv = self.query_one("#settings-list", ListView)
+        if event.key in ("escape", "q", "h"):
+            event.stop()
+            self.dismiss(None)
+        elif event.key == "j":
+            event.stop()
+            lv.action_cursor_down()
+        elif event.key == "k":
+            event.stop()
+            lv.action_cursor_up()
+        elif event.key == "l":
+            event.stop()
+            lv.action_select_cursor()
+
+
 class HelpModal(ModalScreen[None]):
     """Quick keyboard reference modal."""
 
@@ -387,6 +474,7 @@ class HelpModal(ModalScreen[None]):
         "  c  (or Ctrl+Shift+C)  Show the YouTube clip in the now-playing cover\n"
         "  , / .  { / }          Nudge clip offset by ±0.1s / ±1s (saved per track)\n"
         "  u / C                 Paste a YouTube URL / pick another search result\n"
+        "  i                     Settings (play the clip's intro when a track starts)\n"
     )
 
     def __init__(self) -> None:
@@ -926,6 +1014,9 @@ class SwingMusicApp(App):
         self.mpris = MPRISService(self.player)
         # Renders the YouTube clip in place of the now-playing cover (toggled with "c").
         self.clip_renderer = ClipCoverRenderer(self)
+        # Plays the clip's intro when a track starts (setting: clip_intro).
+        self.clip_intro = ClipIntroService(self)
+        self.clip_intro.mode = getattr(self.cfg, "clip_intro", "off")
 
         # Subsonic/Navidrome bridge configuration (optional).
         self.subsonic_client: SubsonicClient | None = None
@@ -1015,6 +1106,7 @@ class SwingMusicApp(App):
 
     def on_mount(self) -> None:
         self.mpris.start()
+        self.clip_intro.start()
         table = self.query_one("#content-table", DataTable)
         table.zebra_stripes = False
         table.focus()
@@ -1823,6 +1915,12 @@ class SwingMusicApp(App):
             self.action_toggle_clip()
             return
 
+        if event.key == "i" and len(self.screen_stack) == 1:
+            event.stop()
+            self._pending_key = ""
+            self.action_show_settings()
+            return
+
         # Clip controls while the clip is showing over the cover.
         if len(self.screen_stack) == 1 and self.clip_renderer.on:
             key = event.key
@@ -2263,6 +2361,16 @@ class SwingMusicApp(App):
     def action_show_help(self) -> None:
         self.push_screen(HelpModal())
 
+    def action_show_settings(self) -> None:
+        self.push_screen(SettingsModal(self.cfg), self._after_settings)
+
+    def _after_settings(self, _result=None) -> None:
+        self.clip_intro.mode = getattr(self.cfg, "clip_intro", "off")
+        labels = dict(CLIP_INTRO_MODES)
+        self._set_status(
+            f"Settings saved — see clip intro: [#8c52ff]{labels.get(self.clip_intro.mode, 'Off')}[/]"
+        )
+
     def action_toggle_clip(self) -> None:
         if self.clip_renderer.on:
             self.clip_renderer.stop()
@@ -2296,6 +2404,7 @@ class SwingMusicApp(App):
         self.push_screen(LyricsModal(self.api, track, self.player))
 
     def action_quit_app(self) -> None:
+        self.clip_intro.stop()
         self.clip_renderer.stop()
         self._push_navidrome_sync()
         self.player.shutdown()
@@ -2308,6 +2417,7 @@ def run() -> None:
     try:
         app.run()
     finally:
+        app.clip_intro.stop()
         app.clip_renderer.stop()
         app.player.shutdown()
         app.mpris.stop()
