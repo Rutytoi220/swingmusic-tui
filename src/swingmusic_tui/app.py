@@ -32,6 +32,7 @@ from .api import (
 )
 from .clipview import CLIP_IMAGE_IDS, ClipCoverRenderer, ClipIntroService
 from .clips import available as clips_available
+from .theme import C, PALETTES, THEME_NAMES, css_variables as theme_css_variables, label as theme_label, set_theme
 from .config import AppConfig
 from .graphics import (
     KITTY_PLACEHOLDER_CELL,
@@ -135,20 +136,20 @@ class LoginModal(ModalScreen[tuple[str, str, str] | None]):
         width: 58;
         height: auto;
         padding: 1 2;
-        background: #161822;
-        border: round #5c7cfa;
+        background: $sw-panel;
+        border: round $sw-blue;
     }
     #login-title {
         text-style: bold;
-        color: #eef0f7;
+        color: $sw-fg;
         margin-bottom: 1;
     }
     .login-label {
-        color: #858ba3;
+        color: $sw-muted;
         margin-top: 1;
     }
     #login-error {
-        color: #ff6b81;
+        color: $sw-pink;
         margin-top: 1;
         height: auto;
     }
@@ -232,21 +233,21 @@ class SortModal(ModalScreen[str | None]):
         width: 40;
         height: auto;
         padding: 1 2;
-        background: #161822;
-        border: round #8c52ff;
+        background: $sw-panel;
+        border: round $sw-accent;
     }
     #sort-title {
         text-style: bold;
-        color: #eef0f7;
+        color: $sw-fg;
         margin-bottom: 1;
     }
     #sort-list {
         height: auto;
         max-height: 14;
-        background: #161822;
+        background: $sw-panel;
     }
     #sort-hint {
-        color: #858ba3;
+        color: $sw-muted;
         margin-top: 1;
     }
     """
@@ -326,9 +327,12 @@ CLIP_INTRO_MODES = [
     ("on", "Always"),
 ]
 
+REPEAT_MODES = [("off", "Off"), ("all", "All"), ("one", "One")]
+TOGGLE_MODES = [("off", "Off"), ("on", "On")]
+
 
 class SettingsModal(ModalScreen[None]):
-    """Minimal settings screen (currently: playing the clip's intro)."""
+    """Settings screen: each row is a switcher you can cycle in place."""
 
     CSS = """
     SettingsModal {
@@ -336,75 +340,141 @@ class SettingsModal(ModalScreen[None]):
         background: rgba(8, 9, 14, 0.75);
     }
     #settings-box {
-        width: 52;
+        width: 60;
         height: auto;
         padding: 1 2;
-        background: #161822;
-        border: round #8c52ff;
+        background: $sw-panel;
+        border: round $sw-accent;
     }
     #settings-title {
         text-style: bold;
-        color: #eef0f7;
+        color: $sw-fg;
         margin-bottom: 1;
     }
-    #settings-list {
+    #settings-table {
         height: auto;
-        max-height: 14;
-        background: #161822;
+        max-height: 16;
+        background: $sw-panel;
+        color: $sw-muted;
+    }
+    #settings-table > .datatable--cursor {
+        background: $sw-sel;
+        color: $sw-fg-bright;
+        text-style: bold;
     }
     #settings-hint {
-        color: #858ba3;
+        color: $sw-muted;
         margin-top: 1;
     }
     """
 
-    def __init__(self, cfg: AppConfig) -> None:
+    ROWS = [
+        ("theme", "Theme"),
+        ("clip_intro", "See clip intro"),
+        ("shuffle", "Shuffle"),
+        ("repeat", "Repeat"),
+        ("volume", "Volume"),
+    ]
+
+    def __init__(self, app) -> None:
         super().__init__()
-        self.cfg = cfg
+        self.music_app = app
+
+    # -- values ---------------------------------------------------------
+
+    def _choices(self, key: str) -> list[str]:
+        if key == "theme":
+            return list(THEME_NAMES)
+        if key == "clip_intro":
+            return [k for k, _ in CLIP_INTRO_MODES]
+        if key == "shuffle":
+            return [k for k, _ in TOGGLE_MODES]
+        if key == "repeat":
+            return [k for k, _ in REPEAT_MODES]
+        if key == "volume":
+            return [str(v) for v in range(0, 101, 5)]
+        return []
+
+    def _value(self, key: str) -> str:
+        return self.music_app.setting_value(key)
+
+    def _value_text(self, key: str) -> str:
+        value = self._value(key)
+        if key == "theme":
+            shown = theme_label(value)
+        elif key == "clip_intro":
+            shown = dict(CLIP_INTRO_MODES).get(value, value.title())
+        elif key == "shuffle":
+            shown = dict(TOGGLE_MODES).get(value, value.title())
+        elif key == "repeat":
+            shown = dict(REPEAT_MODES).get(value, value.title())
+        elif key == "volume":
+            shown = f"{value}%"
+        else:
+            shown = value
+        return f"‹ {shown} ›"
+
+    # -- compose --------------------------------------------------------
 
     def compose(self) -> ComposeResult:
         with Vertical(id="settings-box"):
             yield Static("⚙  Settings", id="settings-title")
-            items = []
-            for key, label in CLIP_INTRO_MODES:
-                prefix = "● " if key == self.cfg.clip_intro else "  "
-                items.append(
-                    ListItem(Label(f"{prefix}See clip intro: {label}"), id=f"intro-{key}")
-                )
-            yield ListView(*items, id="settings-list")
-            yield Static("j/k: Move   Enter/l: Apply   Esc/q: Close", id="settings-hint")
+            yield DataTable(id="settings-table", cursor_type="row", show_header=False)
+            yield Static(
+                "j/k: Move   h/l or Enter: Change   Esc/q: Close", id="settings-hint"
+            )
 
     def on_mount(self) -> None:
-        lv = self.query_one("#settings-list", ListView)
-        lv.focus()
-        for idx, (key, _) in enumerate(CLIP_INTRO_MODES):
-            if key == self.cfg.clip_intro:
-                lv.index = idx
-                break
+        table = self.query_one("#settings-table", DataTable)
+        table.add_column("setting", key="setting")
+        table.add_column("value", key="value")
+        for key, label in self.ROWS:
+            table.add_row(label, self._value_text(key), key=key)
+        table.focus()
+        table.move_cursor(row=0, animate=False)
 
-    def on_list_view_selected(self, event: ListView.Selected) -> None:
-        if event.item.id and event.item.id.startswith("intro-"):
-            self.cfg.clip_intro = event.item.id[6:]
-            try:
-                self.cfg.save()
-            except Exception:
-                pass
-            self.dismiss(None)
+    # -- interaction ----------------------------------------------------
+
+    def _cycle(self, delta: int) -> None:
+        table = self.query_one("#settings-table", DataTable)
+        row = table.cursor_row
+        if not (0 <= row < len(self.ROWS)):
+            return
+        key = self.ROWS[row][0]
+        choices = self._choices(key)
+        if not choices:
+            return
+        current = self._value(key)
+        try:
+            index = choices.index(current)
+        except ValueError:
+            index = 0
+        new_value = choices[(index + delta) % len(choices)]
+        self.music_app.apply_setting(key, new_value)
+        table.update_cell_at(Coordinate(row, 1), self._value_text(key))
+
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        event.stop()
+        self._cycle(1)
 
     def on_key(self, event: events.Key) -> None:
-        lv = self.query_one("#settings-list", ListView)
-        if event.key in ("escape", "q", "h"):
+        table = self.query_one("#settings-table", DataTable)
+        key = event.key
+        if key in ("escape", "q", "ctrl+l"):
             event.stop()
             self.dismiss(None)
-        elif event.key == "j":
+        elif key in ("j", "down"):
             event.stop()
-            lv.action_cursor_down()
-        elif event.key == "k":
+            table.action_cursor_down()
+        elif key in ("k", "up"):
             event.stop()
-            lv.action_cursor_up()
-        elif event.key == "l":
+            table.action_cursor_up()
+        elif key in ("l", "right", "enter", "space"):
             event.stop()
-            lv.action_select_cursor()
+            self._cycle(1)
+        elif key in ("h", "left"):
+            event.stop()
+            self._cycle(-1)
 
 
 class HelpModal(ModalScreen[None]):
@@ -421,25 +491,25 @@ class HelpModal(ModalScreen[None]):
         height: auto;
         max-height: 90%;
         padding: 1 2;
-        background: #161822;
-        border: round #5c7cfa;
+        background: $sw-panel;
+        border: round $sw-blue;
     }
     #help-scroll {
         height: auto;
         max-height: 100%;
-        background: #161822;
+        background: $sw-panel;
     }
     #help-text {
-        color: #eef0f7;
+        color: $sw-fg;
     }
     #help-footer {
-        color: #858ba3;
+        color: $sw-muted;
         margin-top: 1;
     }
     """
 
     HELP_BODY = (
-        "[b #8c52ff]♫  Swing Music TUI — Keybindings[/]\n\n"
+        f"[b {C.accent}]♫  Swing Music TUI — Keybindings[/]\n\n"
         "[b]Navigation (Neovim)[/]\n"
         "  j / k              Move cursor down / up\n"
         "  D / U  or  ^d / ^u Half-page down / up\n"
@@ -474,7 +544,7 @@ class HelpModal(ModalScreen[None]):
         "  c  (or Ctrl+Shift+C)  Show the YouTube clip in the now-playing cover\n"
         "  , / .  { / }          Nudge clip offset by ±0.1s / ±1s (saved per track)\n"
         "  u / C                 Paste a YouTube URL / pick another search result\n"
-        "  i                     Settings (play the clip's intro when a track starts)\n"
+        "  i                     Settings (theme, clip intro, shuffle, repeat, volume)\n"
     )
 
     def __init__(self) -> None:
@@ -539,27 +609,27 @@ class LyricsModal(ModalScreen[None]):
         max-width: 96%;
         height: 88%;
         padding: 1 2;
-        background: #12141c;
-        border: round #5c7cfa;
+        background: $sw-panel2;
+        border: round $sw-blue;
     }
     #lyrics-head {
-        color: #8c52ff;
+        color: $sw-accent;
         text-style: bold;
     }
     #lyrics-meta {
-        color: #858ba3;
+        color: $sw-muted;
     }
     #lyrics-scroll {
         height: 1fr;
         margin-top: 1;
-        background: #12141c;
+        background: $sw-panel2;
     }
     #lyrics-body {
-        color: #eef0f7;
+        color: $sw-fg;
         width: 1fr;
     }
     #lyrics-hint {
-        color: #6c7390;
+        color: $sw-dim;
         margin-top: 1;
     }
     """
@@ -608,7 +678,7 @@ class LyricsModal(ModalScreen[None]):
         if not any(txt for _, txt in self._lines):
             meta.update("")
             if error:
-                body.update(f"[#ff6b81]Could not load lyrics: {error}[/]")
+                body.update(f"[{C.pink}]Could not load lyrics: {error}[/]")
             else:
                 body.update("[dim]No lyrics found for this track.[/]")
             return
@@ -636,11 +706,11 @@ class LyricsModal(ModalScreen[None]):
         text = Text()
         for i, (_, line) in enumerate(self._lines):
             if self._synced and i == current:
-                text.append((line or "♪") + "\n", style="bold #8c52ff")
+                text.append((line or "♪") + "\n", style=f"bold {C.accent}")
             elif self._synced:
-                text.append((line or " ") + "\n", style="#c9cde0")
+                text.append((line or " ") + "\n", style=f"{C.text_soft}")
             else:
-                text.append((line or " ") + "\n", style="#eef0f7")
+                text.append((line or " ") + "\n", style=f"{C.fg}")
         self.query_one("#lyrics-body", Static).update(text)
 
         if self._synced and changed and current >= 0:
@@ -692,7 +762,7 @@ class SwingMusicApp(App):
     CSS = """
     Screen {
         background: ansi_default;
-        color: #eef0f7;
+        color: $sw-fg;
     }
 
     #body {
@@ -703,7 +773,7 @@ class SwingMusicApp(App):
     #sidebar {
         width: 22;
         background: transparent;
-        border-right: solid #2a2d3d;
+        border-right: solid $sw-border;
         padding: 1 0;
     }
 
@@ -717,25 +787,25 @@ class SwingMusicApp(App):
         padding: 0 2;
         height: 3;
         content-align: left middle;
-        color: #9aa0b8;
+        color: $sw-muted;
         background: transparent;
     }
 
     #nav-list > ListItem.--highlight {
-        background: #252942;
-        color: #eef0f7;
+        background: $sw-sel;
+        color: $sw-fg;
         text-style: bold;
     }
 
     #nav-list:focus > ListItem.--highlight {
-        background: #5c7cfa;
-        color: #ffffff;
+        background: $sw-blue;
+        color: $sw-fg-bright;
         text-style: bold;
     }
 
     #server-badge {
         padding: 1 2 0 2;
-        color: #6c7390;
+        color: $sw-dim;
         height: auto;
         background: transparent;
     }
@@ -748,14 +818,14 @@ class SwingMusicApp(App):
     #top-bar {
         height: 3;
         background: transparent;
-        border-bottom: solid #2a2d3d;
+        border-bottom: solid $sw-border;
         padding: 0 2;
         align-vertical: middle;
     }
 
     #view-title {
         width: 1fr;
-        color: #eef0f7;
+        color: $sw-fg;
         text-style: bold;
         content-align: left middle;
         background: transparent;
@@ -763,9 +833,9 @@ class SwingMusicApp(App):
 
     #sort-badge {
         width: auto;
-        color: #b197fc;
+        color: $sw-accent-soft;
         background: transparent;
-        border: round #3b3066;
+        border: round $sw-accent-border;
         padding: 0 1;
         content-align: right middle;
     }
@@ -775,7 +845,7 @@ class SwingMusicApp(App):
         height: 3;
         margin: 0 1;
         background: transparent;
-        border: round #5c7cfa;
+        border: round $sw-blue;
     }
 
     #search-bar.visible {
@@ -787,7 +857,7 @@ class SwingMusicApp(App):
         height: 10;
         padding: 1 2 0 2;
         background: transparent;
-        border-bottom: solid #2a2d3d;
+        border-bottom: solid $sw-border;
     }
 
     #artist-header.visible {
@@ -813,7 +883,7 @@ class SwingMusicApp(App):
     }
 
     #artist-name {
-        color: #ffffff;
+        color: $sw-fg-bright;
         text-style: bold;
         height: 1;
         margin-top: 1;
@@ -821,7 +891,7 @@ class SwingMusicApp(App):
     }
 
     #artist-stats {
-        color: #9aa0b8;
+        color: $sw-muted;
         height: 1;
         margin-top: 1;
         background: transparent;
@@ -838,17 +908,17 @@ class SwingMusicApp(App):
         height: 3;
         padding: 0 2;
         margin-right: 1;
-        color: #9aa0b8;
-        border: round #2a2d3d;
+        color: $sw-muted;
+        border: round $sw-border;
         background: transparent;
         content-align: center middle;
     }
 
     .artist-tab.--active {
-        color: #ffffff;
+        color: $sw-fg-bright;
         text-style: bold;
-        border: round #5c7cfa;
-        background: #252942;
+        border: round $sw-blue;
+        background: $sw-sel;
     }
 
     #content-split {
@@ -864,7 +934,7 @@ class SwingMusicApp(App):
         height: 1fr;
         padding: 0 2;
         overflow: hidden;
-        border-right: solid #2a2d3d;
+        border-right: solid $sw-border;
         background: transparent;
         align: center middle;
     }
@@ -885,7 +955,7 @@ class SwingMusicApp(App):
         height: auto;
         content-align: center middle;
         text-align: center;
-        color: #ffffff;
+        color: $sw-fg-bright;
         text-style: bold;
         margin-top: 1;
         background: transparent;
@@ -896,7 +966,7 @@ class SwingMusicApp(App):
         height: auto;
         content-align: center middle;
         text-align: center;
-        color: #b197fc;
+        color: $sw-accent-soft;
         background: transparent;
     }
 
@@ -910,19 +980,19 @@ class SwingMusicApp(App):
 
     #content-table > .datatable--header {
         background: transparent;
-        color: #858ba3;
+        color: $sw-muted;
         text-style: bold;
     }
 
     #content-table > .datatable--cursor {
-        background: #252942;
-        color: #ffffff;
+        background: $sw-sel;
+        color: $sw-fg-bright;
         text-style: bold;
     }
 
     #content-table:focus > .datatable--cursor {
-        background: #5c7cfa;
-        color: #ffffff;
+        background: $sw-blue;
+        color: $sw-fg-bright;
         text-style: bold;
     }
 
@@ -930,13 +1000,13 @@ class SwingMusicApp(App):
         height: 1;
         padding: 0 2;
         background: transparent;
-        color: #7c829d;
+        color: $sw-dim;
     }
 
     #player-bar {
         height: 4;
         background: transparent;
-        border-top: solid #2a2d3d;
+        border-top: solid $sw-border;
         padding: 0 2;
         align-vertical: middle;
     }
@@ -959,7 +1029,7 @@ class SwingMusicApp(App):
         width: 26;
         height: 3;
         content-align: right middle;
-        color: #9aa0b8;
+        color: $sw-muted;
         background: transparent;
     }
     """
@@ -1017,6 +1087,8 @@ class SwingMusicApp(App):
         # Plays the clip's intro when a track starts (setting: clip_intro).
         self.clip_intro = ClipIntroService(self)
         self.clip_intro.mode = getattr(self.cfg, "clip_intro", "off")
+        # Activate the saved colour palette before the stylesheet is built.
+        self.cfg.theme = set_theme(getattr(self.cfg, "theme", "midnight"))
 
         # Subsonic/Navidrome bridge configuration (optional).
         self.subsonic_client: SubsonicClient | None = None
@@ -1068,6 +1140,13 @@ class SwingMusicApp(App):
         self._pending_key: str = ""
         self._pending_key_time: float = 0.0
         self._last_pushed_trackhash: str = ""
+
+    def get_css_variables(self) -> dict[str, str]:
+        variables = super().get_css_variables()
+        # Called during App.__init__, before self.cfg exists.
+        theme = getattr(getattr(self, "cfg", None), "theme", "midnight")
+        variables.update(theme_css_variables(theme))
+        return variables
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="body"):
@@ -1140,18 +1219,18 @@ class SwingMusicApp(App):
             left.update("[dim]Nothing playing — press Enter on a track[/]")
             center.update(f"[dim]00:00  {'─' * 26}  00:00[/]")
         else:
-            icon = "[#51cf66]▶[/]" if self.player.is_playing else "[#fcc419]⏸[/]"
-            fav = " [#ff6b81]♥[/]" if t.is_favorite else ""
+            icon = f"[{C.green}]▶[/]" if self.player.is_playing else f"[{C.yellow}]⏸[/]"
+            fav = f" [{C.pink}]♥[/]" if t.is_favorite else ""
             title = t.title[:38] + ("…" if len(t.title) > 38 else "")
             artist = t.artists[:38] + ("…" if len(t.artists) > 38 else "")
             left.update(f"{icon} [b]{title}[/]{fav}\n[dim]{artist}[/]")
             bar = make_progress_bar(self.player.position, self.player.duration, width=24)
             center.update(
-                f"[b]{fmt_time(self.player.position)}[/]  [#5c7cfa]{bar}[/]  [dim]{fmt_time(self.player.duration)}[/]"
+                f"[b]{fmt_time(self.player.position)}[/]  [{C.blue}]{bar}[/]  [dim]{fmt_time(self.player.duration)}[/]"
             )
 
-        shf = "[#8c52ff]SHF[/]" if self.player.shuffle else "[dim]shf[/]"
-        rpt_map = {"off": "[dim]rpt[/]", "all": "[#8c52ff]RPT[/]", "one": "[#51cf66]RPT1[/]"}
+        shf = f"[{C.accent}]SHF[/]" if self.player.shuffle else "[dim]shf[/]"
+        rpt_map = {"off": "[dim]rpt[/]", "all": f"[{C.accent}]RPT[/]", "one": f"[{C.green}]RPT1[/]"}
         rpt = rpt_map.get(self.player.repeat, "[dim]rpt[/]")
         right.update(f"{shf} {rpt}  🔊 {self.player.volume:>3}%\n[dim]{self.player.backend_name} • Q:{len(self.player.queue)}[/]")
 
@@ -1225,15 +1304,15 @@ class SwingMusicApp(App):
         if t is None:
             if not self.clip_renderer.on and self._qnp_cover_key != "__none__":
                 self._qnp_cover_key = "__none__"
-                cover_w.update(Text("\n\n\n       ♪\n\n\n", style="bold #5c7cfa"))
+                cover_w.update(Text("\n\n\n       ♪\n\n\n", style=f"bold {C.blue}"))
             if self._qnp_labels != ("[dim]Nothing playing[/]", ""):
                 self._qnp_labels = ("[dim]Nothing playing[/]", "")
                 title_w.update("[dim]Nothing playing[/]")
                 artist_w.update("")
             return
 
-        fav = " [#ff6b81]♥[/]" if t.is_favorite else ""
-        icon = "[#51cf66]▶[/]" if self.player.is_playing else "[#fcc419]⏸[/]"
+        fav = f" [{C.pink}]♥[/]" if t.is_favorite else ""
+        icon = f"[{C.green}]▶[/]" if self.player.is_playing else f"[{C.yellow}]⏸[/]"
         try:
             label_width = max(12, self.query_one("#queue-now-playing", Vertical).size.width - 4)
         except Exception:
@@ -1259,7 +1338,7 @@ class SwingMusicApp(App):
             cached = self.cover_cache.get(ckey)
             if cached is not None:
                 art = self._cover_text(ckey, cached, *self._qnp_cover_size())
-                cover_w.update(art if art is not None else Text("\n\n\n       ♪\n\n\n", style="bold #5c7cfa"))
+                cover_w.update(art if art is not None else Text("\n\n\n       ♪\n\n\n", style=f"bold {C.blue}"))
             else:
                 cover_w.update(Text("\n\n\n     Loading…\n\n\n", style="dim"))
                 self._fetch_qnp_cover(t, ckey)
@@ -1324,7 +1403,7 @@ class SwingMusicApp(App):
             return
         art = self._cover_text(ckey, raw, *self._qnp_cover_size())
         self.query_one("#qnp-cover", Static).update(
-            art if art is not None else Text("\n\n\n       ♪\n\n\n", style="bold #5c7cfa")
+            art if art is not None else Text("\n\n\n       ♪\n\n\n", style=f"bold {C.blue}")
         )
 
     @work(thread=True)
@@ -1339,7 +1418,7 @@ class SwingMusicApp(App):
         if ok:
             self.call_from_thread(
                 self.query_one("#server-badge", Static).update,
-                f"[#51cf66]●[/] {info}\n[dim]{self.cfg.server_url.replace('http://', '').replace('https://', '')}[/]",
+                f"[{C.green}]●[/] {info}\n[dim]{self.cfg.server_url.replace('http://', '').replace('https://', '')}[/]",
             )
             self.call_from_thread(self._load_current_view)
         else:
@@ -1367,7 +1446,7 @@ class SwingMusicApp(App):
             self.cfg.save()
             self.call_from_thread(
                 self.query_one("#server-badge", Static).update,
-                f"[#51cf66]●[/] {user}\n[dim]{url.replace('http://', '').replace('https://', '')}[/]",
+                f"[{C.green}]●[/] {user}\n[dim]{url.replace('http://', '').replace('https://', '')}[/]",
             )
             self.call_from_thread(self._set_status, f"Connected to {url} as {user}")
             self.call_from_thread(self._load_current_view)
@@ -1406,7 +1485,7 @@ class SwingMusicApp(App):
 
     def _track_marker(self, track: Track, position: int) -> Text | str:
         if self._is_current_track(track):
-            return Text("▶", style="bold #51cf66")
+            return Text("▶", style=f"bold {C.green}")
         return str(position)
 
     def _update_list_marker(self) -> None:
@@ -1427,7 +1506,7 @@ class SwingMusicApp(App):
                 if number is not None:
                     table.update_cell_at(Coordinate(self._list_marker_row, 0), number)
             if new_row >= 0:
-                table.update_cell_at(Coordinate(new_row, 0), Text("▶", style="bold #51cf66"))
+                table.update_cell_at(Coordinate(new_row, 0), Text("▶", style=f"bold {C.green}"))
         except Exception:
             return
         self._list_marker_row = new_row
@@ -1588,7 +1667,7 @@ class SwingMusicApp(App):
                 else:
                     self.call_from_thread(self._render_playlists, playlists)
         except Exception as exc:
-            self.call_from_thread(self._set_status, f"[#ff6b81]Error: {exc}[/]")
+            self.call_from_thread(self._set_status, f"[{C.pink}]Error: {exc}[/]")
 
     def _reset_table(self, columns: list[str]) -> DataTable:
         table = self.query_one("#content-table", DataTable)
@@ -1672,7 +1751,7 @@ class SwingMusicApp(App):
         cover = self.query_one("#artist-cover", Static)
         cover_key = f"artist:{page.artist.artisthash or page.image or page.artist.name}"
         art_text = self._cover_text(cover_key, page.image_bytes, 16, 8)
-        cover.update(art_text if art_text is not None else Text("\n\n   ♪\n", style="bold #8c52ff"))
+        cover.update(art_text if art_text is not None else Text("\n\n   ♪\n", style=f"bold {C.accent}"))
 
         self.query_one("#artist-name", Static).update(page.artist.name)
         parts = [f"{len(page.tracks)} songs"]
@@ -1794,7 +1873,7 @@ class SwingMusicApp(App):
         ql = q.lower()
         base_title = f"Now Playing & Queue ({len(self.player.queue)} tracks)"
         if self.player.shuffle:
-            base_title += "  •  [#8c52ff]Shuffled[/]"
+            base_title += f"  •  [{C.accent}]Shuffled[/]"
         title = f"Queue • Filter: \"{q}\"" if q else base_title
         self.query_one("#view-title", Static).update(title)
         table = self._reset_table(["#", "Title", "Artist", "Time", "♥"])
@@ -2231,7 +2310,7 @@ class SwingMusicApp(App):
             else:
                 self.call_from_thread(self._set_status, f"Album not found: {album_name}")
         except Exception as exc:
-            self.call_from_thread(self._set_status, f"[#ff6b81]Error: {exc}[/]")
+            self.call_from_thread(self._set_status, f"[{C.pink}]Error: {exc}[/]")
 
     def action_go_to_artist(self) -> None:
         t = self._target_track()
@@ -2264,7 +2343,7 @@ class SwingMusicApp(App):
             else:
                 self.call_from_thread(self._set_status, f"Artist not found: {artist_name}")
         except Exception as exc:
-            self.call_from_thread(self._set_status, f"[#ff6b81]Error: {exc}[/]")
+            self.call_from_thread(self._set_status, f"[{C.pink}]Error: {exc}[/]")
 
     def action_enqueue_selected(self) -> None:
         table = self.query_one("#content-table", DataTable)
@@ -2314,7 +2393,7 @@ class SwingMusicApp(App):
             idx = self.player.index if self.player.index >= 0 else 0
             ok = bridge.push(list(self.player.queue), idx, self.player.position)
         except Exception as exc:
-            self.call_from_thread(self._set_status, f"[#ff6b81]Navidrome push failed: {exc}[/]")
+            self.call_from_thread(self._set_status, f"[{C.pink}]Navidrome push failed: {exc}[/]")
             return
         if ok:
             self.call_from_thread(self._set_status, f"Pushed {len(bridge.queue_ids)} track(s) to Navidrome")
@@ -2343,7 +2422,7 @@ class SwingMusicApp(App):
         try:
             result = bridge.pull(known_tracks=list(self.player.queue))
         except Exception as exc:
-            self.call_from_thread(self._set_status, f"[#ff6b81]Navidrome pull failed: {exc}[/]")
+            self.call_from_thread(self._set_status, f"[{C.pink}]Navidrome pull failed: {exc}[/]")
             return
         if result is None:
             self.call_from_thread(self._set_status, "Navidrome returned an empty queue")
@@ -2354,7 +2433,7 @@ class SwingMusicApp(App):
             if position > 0:
                 self.player.set_position(position)
         except Exception as exc:
-            self.call_from_thread(self._set_status, f"[#ff6b81]Failed to load pulled queue: {exc}[/]")
+            self.call_from_thread(self._set_status, f"[{C.pink}]Failed to load pulled queue: {exc}[/]")
             return
         self.call_from_thread(self._set_status, f"Loaded {len(tracks)} track(s) from Navidrome (position {fmt_time(position)})")
 
@@ -2362,14 +2441,62 @@ class SwingMusicApp(App):
         self.push_screen(HelpModal())
 
     def action_show_settings(self) -> None:
-        self.push_screen(SettingsModal(self.cfg), self._after_settings)
+        self.push_screen(SettingsModal(self))
 
-    def _after_settings(self, _result=None) -> None:
-        self.clip_intro.mode = getattr(self.cfg, "clip_intro", "off")
-        labels = dict(CLIP_INTRO_MODES)
-        self._set_status(
-            f"Settings saved — see clip intro: [#8c52ff]{labels.get(self.clip_intro.mode, 'Off')}[/]"
-        )
+    # -- settings -------------------------------------------------------
+
+    def setting_value(self, key: str) -> str:
+        if key == "theme":
+            return self.cfg.theme
+        if key == "clip_intro":
+            return self.cfg.clip_intro
+        if key == "shuffle":
+            return "on" if self.player.shuffle else "off"
+        if key == "repeat":
+            return self.player.repeat
+        if key == "volume":
+            return str(int(self.player.volume))
+        return ""
+
+    def apply_setting(self, key: str, value: str) -> None:
+        if key == "theme":
+            self.cfg.theme = set_theme(value)
+            self.refresh_css(animate=False)
+            self._set_status(f"Theme: [{C.accent}]{theme_label(self.cfg.theme)}[/]")
+            try:
+                self._load_current_view()
+            except Exception:
+                pass
+        elif key == "clip_intro":
+            self.cfg.clip_intro = value
+            self.clip_intro.mode = value
+            self._set_status(
+                f"See clip intro: [{C.accent}]{dict(CLIP_INTRO_MODES).get(value, value)}[/]"
+            )
+        elif key == "shuffle":
+            want = value == "on"
+            if self.player.shuffle != want:
+                self.player.toggle_shuffle()
+            self.cfg.shuffle = want
+            if self.current_view == "queue" and not self.subview_stack:
+                try:
+                    self._render_queue()
+                except Exception:
+                    pass
+        elif key == "repeat":
+            for _ in range(3):
+                if self.player.repeat == value:
+                    break
+                self.player.cycle_repeat()
+            self.cfg.repeat = self.player.repeat
+        elif key == "volume":
+            self.player.set_volume(int(value))
+            self.cfg.volume = int(value)
+        try:
+            self.cfg.save()
+        except Exception:
+            pass
+        self._refresh_player_bar()
 
     def action_toggle_clip(self) -> None:
         if self.clip_renderer.on:

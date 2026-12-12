@@ -224,6 +224,26 @@ Keys while the clip is on:
 - `Space`, `n` / `p`, `[` / `]` — pause, skip and seek as usual
 - `i` — settings
 
+### Settings
+
+Press `i` for the settings screen. Every row is a switcher — `j`/`k` to move,
+`h`/`l` (or `Enter`) to change the value in place:
+
+| Setting | Values |
+| --- | --- |
+| Theme | Midnight, Nord, Gruvbox, Catppuccin |
+| See clip intro | Off, Only when the clip is on, Always |
+| Shuffle | Off / On |
+| Repeat | Off / All / One |
+| Volume | 0–100% |
+
+Changes apply immediately and are saved to `config.json` (`theme`,
+`clip_intro`, `shuffle`, `repeat`, `volume`).
+
+Themes recolour the whole interface — panels, borders, selection, accents and
+the Rich markup (status line, markers, progress bar) come from a single
+palette, so nothing is left in the old colours.
+
 ### Clip intro
 
 Music videos usually open with a short lead-in before the music starts — that

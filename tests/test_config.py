@@ -106,3 +106,10 @@ class ClipIntroConfigTests(unittest.TestCase):
                 cfg.save()
                 self.assertEqual(json.loads(path.read_text())["clip_intro"], "on")
                 self.assertEqual(config.AppConfig.load().clip_intro, "on")
+
+
+class ThemeConfigTests(unittest.TestCase):
+    def test_default_theme(self) -> None:
+        from swingmusic_tui.config import AppConfig
+
+        self.assertEqual(AppConfig().theme, "midnight")

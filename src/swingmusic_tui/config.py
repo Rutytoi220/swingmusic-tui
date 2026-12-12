@@ -62,6 +62,7 @@ class AppConfig:
     shuffle: bool = False
     repeat: str = "off"  # off, all, one
     quality: str = "original"
+    theme: str = "midnight"  # midnight, nord, gruvbox, catppuccin
     # When to play the clip's intro (the video lead-in before the song starts):
     # "off", "clip" (only while the clip overlay is on) or "on" (always).
     clip_intro: str = "off"

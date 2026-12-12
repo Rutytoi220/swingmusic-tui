@@ -109,21 +109,21 @@ class ClipResultsModal(ModalScreen["clips.ClipResult | None"]):
         height: auto;
         max-height: 22;
         padding: 1 2;
-        background: #12141c;
-        border: round #5c7cfa;
+        background: $sw-panel2;
+        border: round $sw-blue;
     }
     #clipres-title {
         text-style: bold;
-        color: #8c52ff;
+        color: $sw-accent;
         margin-bottom: 1;
     }
     #clipres-table {
         height: auto;
         max-height: 15;
-        background: #12141c;
+        background: $sw-panel2;
     }
     #clipres-hint {
-        color: #858ba3;
+        color: $sw-muted;
         margin-top: 1;
     }
     """
@@ -191,16 +191,16 @@ class ClipUrlModal(ModalScreen["str | None"]):
         max-width: 96%;
         height: auto;
         padding: 1 2;
-        background: #12141c;
-        border: round #5c7cfa;
+        background: $sw-panel2;
+        border: round $sw-blue;
     }
     #clipurl-title {
         text-style: bold;
-        color: #8c52ff;
+        color: $sw-accent;
         margin-bottom: 1;
     }
     #clipurl-hint {
-        color: #858ba3;
+        color: $sw-muted;
         margin-top: 1;
     }
     """
