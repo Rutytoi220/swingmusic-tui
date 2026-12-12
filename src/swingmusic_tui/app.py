@@ -385,7 +385,7 @@ class HelpModal(ModalScreen[None]):
         "  L / q              Server Login / Quit\n\n"
         "[b]Clip overlay[/]\n"
         "  c  (or Ctrl+Shift+C)  Show the YouTube clip in the now-playing cover\n"
-        "  , / .  { / }          Nudge clip offset by ±1s / ±10s (saved per track)\n"
+        "  , / .  { / }          Nudge clip offset by ±0.1s / ±1s (saved per track)\n"
         "  u / C                 Paste a YouTube URL / pick another search result\n"
     )
 
@@ -1828,13 +1828,13 @@ class SwingMusicApp(App):
             key = event.key
             nudge: float | None = None
             if key in (",", "comma"):
-                nudge = -1.0
+                nudge = -0.1
             elif key in (".", "full_stop"):
-                nudge = 1.0
+                nudge = 0.1
             elif key in ("{", "left_curly_bracket"):
-                nudge = -10.0
+                nudge = -1.0
             elif key in ("}", "right_curly_bracket"):
-                nudge = 10.0
+                nudge = 1.0
             if nudge is not None:
                 event.stop()
                 self._pending_key = ""

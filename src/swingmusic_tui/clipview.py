@@ -260,6 +260,13 @@ class ClipCoverRenderer:
         self._seek_mode: int = 0  # 0 = input seek, 1 = output seek (fallback)
         self._fail_streak: int = 0
         self._cover_error: bool = False
+        # Song clock interpolation: the cvlc backend reports whole seconds, so
+        # the raw position jumps by 1s. Extrapolate from the last change instead.
+        self._pos_seen: float = -1.0
+        self._pos_at: float = 0.0
+        # Frames are shown a moment after their timestamp is computed (encode,
+        # kitty upload, terminal write); aim slightly ahead to compensate.
+        self._display_lag: float = 0.06
 
         # (cols, rows, visible, pixel_width, pixel_height) of the cover panel.
         self._state: tuple[int, int, bool, int, int] | None = None
@@ -365,13 +372,30 @@ class ClipCoverRenderer:
         parts.append(f"offset {clips.format_offset(self._offset)}")
         if self._status:
             parts.append(f"[dim]{self._status}[/]")
-        parts.append("[dim], . ±1s · { } ±10s · u URL · C source · c off[/]")
+        parts.append("[dim], . ±0.1s · { } ±1s · u URL · C source · c off[/]")
         try:
             self.app._set_status("  •  ".join(parts))
         except Exception:
             pass
 
     # -- lookup ---------------------------------------------------------
+
+    def _song_position(self) -> float:
+        """Playing position, smoothly interpolated between backend updates.
+
+        The cvlc backend only reports whole seconds, so using ``position``
+        directly makes the clip jump by up to a second. Interpolate from the
+        moment the value last changed instead.
+        """
+        pos = float(self.player.position or 0.0)
+        now = time.monotonic()
+        playing = self.player.is_playing and not self.player.is_paused
+        if not playing or pos != self._pos_seen:
+            self._pos_seen = pos
+            self._pos_at = now
+            return pos
+        # Clamp so a stalled backend can't make the clip run away.
+        return pos + min(now - self._pos_at, 1.5)
 
     @staticmethod
     def _key(track: Track) -> str:
@@ -657,7 +681,7 @@ class ClipCoverRenderer:
             if restart.is_set() or stop.is_set():
                 continue
 
-            start = max(0.0, self.player.position + self._offset)
+            start = max(0.0, self._song_position() + self._offset)
             stream_start = max(0.0, start + self._lag)
             # Video time of the first decoded frame (what -ss seeks to).
             video_start = start if self.player.is_paused else stream_start
@@ -712,7 +736,7 @@ class ClipCoverRenderer:
                             break
                         if self.player.current_track is not self._track:
                             break
-                        if abs(self.player.position - start) > 1.0:
+                        if abs(self._song_position() - start) > 1.0:
                             break  # seeked while paused: redraw at the new spot
                         if time.monotonic() - last_check > 1.0:
                             last_check = time.monotonic()
@@ -725,7 +749,6 @@ class ClipCoverRenderer:
                 self._set_status("Playing")
                 frame_idx = 0
                 frame_bytes = frame_w * frame_h * 3
-                started = time.monotonic()
                 first_frame = True
                 respawning = False
                 failed = False
@@ -741,19 +764,18 @@ class ClipCoverRenderer:
                         if st is None or not st[2] or (st[0], st[1]) != (panel_cols, panel_rows):
                             break
 
-                    # Periodically correct drift against the song clock (seeks,
-                    # pauses and small clock differences).
-                    if frame_idx % 8 == 0:
-                        expected = video_start + frame_idx / FPS
-                        target = self.player.position + self._offset
-                        if abs(expected - target) > 2.5:
-                            break
-
-                    # Pace frames against the wall clock so video plays at 1x
-                    # instead of ffmpeg decoding the whole pipe as fast as it can.
-                    wait = frame_idx / FPS - (time.monotonic() - started)
-                    if wait > 0:
-                        time.sleep(min(wait, 0.05))
+                    # Drive playback off the song clock rather than the wall
+                    # clock: compare the timestamp of the next frame with where
+                    # the song should be and hold or drop frames to stay locked.
+                    err = (video_start + frame_idx / FPS) - (
+                        self._song_position() + self._offset + self._display_lag
+                    )
+                    self._last_err = err
+                    if err > 1.2 or err < -1.2:
+                        break  # too far gone (seek / stall): reseek below
+                    if err > 0.06:
+                        # Ahead of the song: hold this frame until it catches up.
+                        time.sleep(min(err, 0.12))
                         continue
 
                     buf = proc.stdout.read(frame_bytes)
@@ -761,16 +783,17 @@ class ClipCoverRenderer:
                         if frame_idx == 0:
                             # No frame at all: ffmpeg died. Report why and retry
                             # with the other seek strategy.
-                            err = self._read_stderr(proc)
+                            err_text = self._read_stderr(proc)
                             self._fail_streak += 1
                             self._seek_mode = 1 - self._seek_mode
                             self._stream = None  # force a fresh resolve next time
                             self._set_status(
-                                f"Clip failed: {err or 'ffmpeg produced no frame'}"
+                                f"Clip failed: {err_text or 'ffmpeg produced no frame'}"
                             )
                             failed = True
                             stop.wait(0.5 if self._fail_streak < 3 else 6.0)
                         break
+                    frame_idx += 1
                     if first_frame:
                         # ffmpeg needs a moment to open the stream and seek;
                         # measure it so the next spawn starts ahead by that much
@@ -782,20 +805,19 @@ class ClipCoverRenderer:
                         lag = time.monotonic() - spawned_at
                         applied = self._lag
                         self._lag = lag
-                        if abs(lag - applied) > 0.7 and self._lag_attempts < 2:
+                        if abs(lag - applied) > 0.35 and self._lag_attempts < 2:
                             self._lag_attempts += 1
                             respawning = True
                             break
-                        # Anchor the pacing clock at the first displayed frame so
-                        # startup time doesn't make the first frames burst early.
-                        started = time.monotonic()
+                    if err < -0.06:
+                        # Behind the song: drop this frame to catch up (a few
+                        # frames at most, so the skip is imperceptible).
+                        continue
                     try:
                         png = self._encode(buf, frame_w, frame_h)
                     except Exception:
-                        frame_idx += 1
                         continue
                     self._post(self._show_frame, png)
-                    frame_idx += 1
 
                 if frame_idx == 0 and not respawning and not failed and not stop.is_set():
                     self._set_status("Clip ended")

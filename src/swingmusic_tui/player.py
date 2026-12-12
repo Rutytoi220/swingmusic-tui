@@ -620,7 +620,10 @@ class AudioPlayer:
 
     def _monitor_loop(self) -> None:
         while not self._stop_monitor.is_set():
-            time.sleep(0.5)
+            # Poll quickly: the cvlc backend only reports whole seconds, so a
+            # slow poll makes the position lag up to a second behind the audio
+            # (the clip renderer interpolates between these samples).
+            time.sleep(0.2)
             with self._lock:
                 proc = self._proc
                 if proc is None:
@@ -671,7 +674,7 @@ class AudioPlayer:
                                 self.duration = float(int(line))
                                 break
                 elif self._backend == "ffplay" and self.is_playing and not self.is_paused:
-                    self.position += 0.5
+                    self.position += 0.2  # one monitor interval
 
                 # Periodically save session every 3s while playing so closing the window preserves timestamp
                 if self.is_playing and not self.is_paused and (time.monotonic() - self._last_session_save >= 3.0):

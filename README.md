@@ -204,15 +204,21 @@ video_time = song_position + offset
 ```
 
 So if the song starts at 0:00 but the actual music starts at 0:10 in the video,
-set the offset to `+10s`. Press `,` / `.` to nudge it by 1 second, `{` / `}`
-by 10 seconds; the offset is saved per track in
+set the offset to `+10s`. Press `,` / `.` to nudge it by 0.1 s, `{` / `}`
+by 1 s; the offset is saved per track in
 `~/.config/swingmusic-tui/clips.json`. Seeks (`[` / `]`) and track skips are
 followed automatically — the clip resyncs itself.
+
+Playback is driven off the song clock rather than a wall clock: frames are
+held or dropped by a few milliseconds to stay locked to the audio, ffmpeg's
+stream-open latency is measured and compensated, and the playing position is
+interpolated between backend samples (cvlc only reports whole seconds), which
+keeps the clip within about ±0.05 s of the song.
 
 Keys while the clip is on:
 
 - `c` — hide the clip and restore the album cover
-- `,` / `.`, `{` / `}` — adjust the offset ±1s / ±10s (saved automatically)
+- `,` / `.`, `{` / `}` — adjust the offset ±0.1s / ±1s (saved automatically)
 - `C` — search again and pick from the YouTube results
 - `u` — paste a specific YouTube URL
 - `Space`, `n` / `p`, `[` / `]` — pause, skip and seek as usual
