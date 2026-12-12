@@ -62,18 +62,6 @@ def frame_dims(px_w: int, px_h: int) -> tuple[int, int]:
     return px_w, px_h
 
 
-def intro_span(offset: float, seconds: float, min_lead_in: float = 3.0) -> tuple[float, float]:
-    """How long to play the clip at the start, and where the song then resumes.
-
-    Returns ``(clip_seconds, song_position)``. The clip always starts at 0:00
-    (with its own audio); the song then continues from the point the clip
-    reached, so nothing is played twice. A video that really starts later than
-    the song (a lead-in bigger than ``min_lead_in``) needs at least that much
-    time, otherwise the configured ``seconds`` are used.
-    """
-    lead_in = offset if offset >= min_lead_in else 0.0
-    length = max(lead_in, max(0.0, seconds))
-    return length, max(0.0, length - offset)
 
 
 def layout_grid(
@@ -250,295 +238,6 @@ class ClipUrlModal(ModalScreen["str | None"]):
         self.dismiss(value or None)
 
 
-class ClipIntroService:
-    """Plays the video's intro (with its own audio) when a track starts.
-
-    Music videos often begin with a lead-in before the music starts; the sync
-    offset is exactly that lead-in length (``video_time = song_position +
-    offset``). With this service enabled the song is held at 0:00 while the
-    clip's intro plays — the clip's audio from 0:00 to the offset, plus the
-    video frames when the cover clip is on — and then the downloaded song
-    starts at 0:00 with the clip muted and locked to it.
-    """
-
-    MIN_INTRO = 3.0  # a detected lead-in shorter than this is not a lead-in
-
-    def __init__(self, app) -> None:
-        self.app = app
-        self.player: AudioPlayer = app.player
-        self.mode: str = "off"  # off | clip | on
-        self.active: bool = False
-        self.started_at: float = 0.0
-        self.duration: float = 0.0
-        self._key: str = ""
-        self._armed: bool = False
-        self._done: set[str] = set()
-        self._presynced: str = ""
-        self._handover: float = 0.0
-        self._arm_until: float = 0.0
-        self._prefetching: bool = False
-        self._log_path = Path.home() / ".config" / "swingmusic-tui" / "clip-intro.log"
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
-        self._audio: subprocess.Popen[bytes] | None = None
-
-    # -- lifecycle ------------------------------------------------------
-
-    def start(self) -> None:
-        if self._thread is not None:
-            return
-        try:
-            self._log_path.parent.mkdir(parents=True, exist_ok=True)
-            self._log_path.write_text("", encoding="utf-8")
-        except Exception:
-            pass
-        self._log(f"service start (mode={self.mode})")
-        self._stop.clear()
-        self._thread = threading.Thread(
-            target=self._loop, name="swtui-clip-intro", daemon=True
-        )
-        self._thread.start()
-
-    def stop(self) -> None:
-        self._stop.set()
-        self._kill_audio()
-        if self._thread is not None:
-            self._thread.join(timeout=1.5)
-            self._thread = None
-
-    def _log(self, message: str) -> None:
-        """Append a line to clip-intro.log (small, overwritten each run)."""
-        try:
-            stamp = time.strftime("%H:%M:%S")
-            with open(self._log_path, "a", encoding="utf-8") as handle:
-                handle.write(f"{stamp} {message}\n")
-        except Exception:
-            pass
-
-    def _status(self, message: str) -> None:
-        try:
-            self.app.call_from_thread(self.app._set_status, message)
-        except Exception:
-            pass
-
-    def elapsed(self) -> float | None:
-        """Seconds into the intro while it plays, else None."""
-        if not self.active:
-            return None
-        return time.monotonic() - self.started_at
-
-    # -- helpers --------------------------------------------------------
-
-    def _kill_audio(self) -> None:
-        proc, self._audio = self._audio, None
-        ClipCoverRenderer._kill(proc)
-
-    def _mode_allows(self) -> bool:
-        if self.mode == "on":
-            return True
-        if self.mode == "clip":
-            return self.app.clip_renderer.on
-        return False
-
-    def _loop(self) -> None:
-        while not self._stop.is_set():
-            try:
-                self._tick()
-            except Exception as exc:
-                import traceback
-
-                self._log(f"tick error: {type(exc).__name__}: {exc}")
-                self._log(traceback.format_exc())
-                self.active = False
-                self._kill_audio()
-            self._stop.wait(0.15)
-
-    def _tick(self) -> None:
-        track = self.player.current_track
-        if track is None:
-            self._key = ""
-            self._armed = False
-            return
-        key = clips.track_key(track)
-        if key != self._key:
-            self._key = key
-            self._presynced = ""
-            self._armed = False
-            self._arm_until = time.monotonic() + 2.5
-            self._log(
-                f"track {key} pos={self.player.position:.2f} "
-                f"playing={self.player.is_playing} paused={self.player.is_paused}"
-            )
-        # Arm for a track that is just starting from the beginning. Retried for
-        # a moment because the player may not have flipped is_playing yet.
-        if (
-            not self._armed
-            and not self.active
-            and time.monotonic() < self._arm_until
-            and key not in self._done
-            and self.player.position <= 1.5
-            and self.player.is_playing
-            and not self.player.is_paused
-        ):
-            self._armed = True
-            self._log("armed for intro")
-        if self._armed and not self.active:
-            if not self._mode_allows():
-                self._armed = False
-                self._log(f"intro skipped: mode {self.mode} not allowed (clip off)")
-            else:
-                self._play_intro(key, track)
-                return
-        # While a track plays, prepare the next one so its intro can start
-        # instantly (search, verification and offset detection are slow).
-        self._maybe_prefetch()
-
-    def _maybe_prefetch(self) -> None:
-        if self.active or not self.player.is_playing or self.player.is_paused:
-            return
-        if self.mode == "off" and not self.app.clip_renderer.on:
-            return  # nobody is going to show the clip: don't spend the network
-        if self.player.position < 20 or self._presynced == self._key:
-            return
-        upcoming = self._next_track()
-        if upcoming is None:
-            return
-        self._presynced = self._key
-        key = clips.track_key(upcoming)
-        entry = clips.get(key)
-        if entry is not None and entry.verified and entry.synced:
-            return
-        if self._prefetching:
-            return
-        # Never block the tick loop: it has to react within a couple of seconds
-        # when the next track starts.
-        self._prefetching = True
-
-        def worker() -> None:
-            try:
-                song_url, song_headers = self.app.clip_song_source(upcoming)
-                clips.prepare_entry(upcoming, song_url, song_headers)
-                self._log(f"prefetched {key}")
-            except Exception as exc:  # pragma: no cover - best effort
-                self._log(f"prefetch failed: {exc}")
-            finally:
-                self._prefetching = False
-
-        threading.Thread(target=worker, name="swtui-clip-prefetch", daemon=True).start()
-
-    def _next_track(self):
-        """The track that will play next (queue order, shuffle aware)."""
-        try:
-            display = self.player.queue_display()
-        except Exception:
-            return None
-        current = self.player.current_track
-        if current is None:
-            return None
-        cur_key = clips.track_key(current)
-        for pos, (_index, track) in enumerate(display):
-            if clips.track_key(track) == cur_key:
-                if pos + 1 < len(display):
-                    return display[pos + 1][1]
-                break
-        return None
-
-    def _play_intro(self, key: str, track) -> None:
-        self._armed = False
-        self._done.add(key)
-        # Hold the song at the start while we work out (or fetch) the clip.
-        self.player.pause()
-        song_url, song_headers = self.app.clip_song_source(track)
-        entry = clips.prepare_entry(track, song_url, song_headers)
-        if entry is None:
-            self._log("intro skipped: no clip found")
-            self._resume(key, 0.0)
-            return
-        try:
-            stream = clips.resolve_stream(entry.url)
-        except Exception as exc:
-            self._log(f"intro skipped: cannot open the clip ({exc})")
-            self._resume(key, 0.0)
-            return
-
-        # Play the clip from 0:00 (with its own audio) for ``length`` seconds.
-        # A video that genuinely starts later than the song needs at least its
-        # own lead-in; otherwise the configured length is used. The song then
-        # picks up exactly where the clip left off.
-        target = float(getattr(self.app.cfg, "clip_intro_seconds", 10) or 10)
-        duration, self._handover = intro_span(float(entry.offset), target, self.MIN_INTRO)
-        self._log(
-            f"intro start: clip 0..{duration:.1f}s, handover at {self._handover:.1f}s "
-            f"(offset {entry.offset})"
-        )
-        self._status(f"Clip intro: {duration:.0f}s, then the song")
-        self.duration = duration
-        self.started_at = time.monotonic()
-        self.active = True
-        self._bump_renderer()
-        try:
-            cmd = [
-                "ffplay",
-                "-nodisp",
-                "-autoexit",
-                "-loglevel",
-                "quiet",
-                "-ss",
-                "0",
-                "-t",
-                f"{duration + 0.15:.3f}",
-                stream,
-            ]
-            self._audio = subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        except Exception:
-            self._audio = None
-
-        # Wait for the intro to finish (or the user to do something else).
-        while not self._stop.is_set():
-            if time.monotonic() - self.started_at >= duration:
-                break
-            if self.player.current_track is None:
-                break
-            cur_key = (
-                self.player.current_track.trackhash
-                or f"{self.player.current_track.artists} - {self.player.current_track.title}"
-            )
-            if cur_key != key:
-                break
-            self._stop.wait(0.05)
-
-        self._log("intro end")
-        self._status(f"Song continues from {self._handover:.0f}s")
-        self._kill_audio()
-        self._resume(key, self._handover)
-        self.active = False
-        self._bump_renderer()
-
-    def _resume(self, key: str, position: float = 0.0) -> None:
-        """Start the held song (unless the user already skipped elsewhere)."""
-        self.active = False
-        if self.player.current_track is None:
-            return
-        if clips.track_key(self.player.current_track) != key:
-            return
-        if position > 0.1:
-            self.player.set_position(position)
-        else:
-            self.player.set_position(0.0)
-        self.player.play()
-
-    def _bump_renderer(self) -> None:
-        try:
-            self.app.clip_renderer.bump()
-        except Exception:
-            pass
-
-
 class ClipCoverRenderer:
     """Background thread drawing the track's clip into the ``#qnp-cover`` panel.
 
@@ -564,6 +263,8 @@ class ClipCoverRenderer:
         self._seek_mode: int = 0  # 0 = input seek, 1 = output seek (fallback)
         self._fail_streak: int = 0
         self._cover_error: bool = False
+        self._prefetching: bool = False
+        self._prefetched: str = ""
         # Song clock interpolation: the cvlc backend reports whole seconds, so
         # the raw position jumps by 1s. Extrapolate from the last change instead.
         self._pos_seen: float = -1.0
@@ -701,25 +402,9 @@ class ClipCoverRenderer:
         # Clamp so a stalled backend can't make the clip run away.
         return pos + min(now - self._pos_at, 1.5)
 
-    def _intro_elapsed(self) -> float | None:
-        intro = getattr(self.app, "clip_intro", None)
-        if intro is None:
-            return None
-        try:
-            return intro.elapsed()
-        except Exception:
-            return None
-
     def _video_target(self) -> float:
         """Where the video should be right now, in video time."""
-        elapsed = self._intro_elapsed()
-        if elapsed is not None:
-            return elapsed  # intro: follow the wall clock, the song is held
         return self._song_position() + self._offset
-
-    def bump(self) -> None:
-        """Ask the pump to restart (used when the intro starts/ends)."""
-        self._restart.set()
 
     @staticmethod
     def _key(track: Track) -> str:
@@ -843,6 +528,60 @@ class ClipCoverRenderer:
         except Exception:
             pass
 
+    # -- next-clip prefetch ---------------------------------------------
+
+    def _maybe_prefetch(self) -> None:
+        """Prepare the upcoming track's clip in the background while we play.
+
+        Searching, verifying and sync-aligning a clip takes several seconds;
+        doing it for the next track means its clip (and its offset) is ready
+        the moment playback moves on.
+        """
+        if self._prefetching or not self.player.is_playing or self.player.is_paused:
+            return
+        if self._song_position() < 20:
+            return
+        key = clips.track_key(self._track) if self._track is not None else ""
+        if not key or self._prefetched == key:
+            return
+        upcoming = self._next_track()
+        if upcoming is None:
+            return
+        self._prefetched = key
+        next_key = clips.track_key(upcoming)
+        entry = clips.get(next_key)
+        if entry is not None and entry.verified and entry.synced:
+            return
+        self._prefetching = True
+
+        def worker() -> None:
+            try:
+                song_url, song_headers = self.app.clip_song_source(upcoming)
+                clips.prepare_entry(upcoming, song_url, song_headers)
+            except Exception:
+                pass
+            finally:
+                self._prefetching = False
+
+        threading.Thread(target=worker, name="swtui-clip-prefetch", daemon=True).start()
+
+    def _next_track(self):
+        """The track that will play next (queue order, shuffle aware)."""
+        try:
+            display = self.player.queue_display()
+        except Exception:
+            return None
+        current = self.player.current_track
+        if current is None:
+            return None
+        cur_key = clips.track_key(current)
+        for pos, (_index, track) in enumerate(display):
+            if clips.track_key(track) == cur_key:
+                if pos + 1 < len(display):
+                    return display[pos + 1][1]
+                break
+        return None
+
     # -- playback pump --------------------------------------------------
 
     def _pump(self, stop: threading.Event, restart: threading.Event) -> None:
@@ -912,6 +651,8 @@ class ClipCoverRenderer:
                     continue
             stream = self._stream
 
+            self._maybe_prefetch()
+
             state = self._state
             if state is None or not state[2]:
                 # Cover panel hidden (another view) — idle until it returns.
@@ -936,8 +677,7 @@ class ClipCoverRenderer:
             if restart.is_set() or stop.is_set():
                 continue
 
-            intro_on = self._intro_elapsed() is not None
-            still = self.player.is_paused and not intro_on
+            still = self.player.is_paused
             start = max(0.0, self._video_target())
             stream_start = max(0.0, start + self._lag)
             # Video time of the first decoded frame (what -ss seeks to).
@@ -1003,7 +743,7 @@ class ClipCoverRenderer:
                         stop.wait(0.2)
                     continue
 
-                self._set_status("Intro" if intro_on else "Playing")
+                self._set_status("Playing")
                 frame_idx = 0
                 frame_bytes = frame_w * frame_h * 3
                 first_frame = True
@@ -1012,8 +752,7 @@ class ClipCoverRenderer:
                 while not stop.is_set():
                     if restart.is_set():
                         break
-                    in_intro = self._intro_elapsed() is not None
-                    if not in_intro and not (self.player.is_playing and not self.player.is_paused):
+                    if not (self.player.is_playing and not self.player.is_paused):
                         break
                     if self.player.current_track is not self._track:
                         break

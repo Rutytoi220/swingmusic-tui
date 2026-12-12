@@ -30,7 +30,7 @@ from .api import (
     Track,
     sort_tracks,
 )
-from .clipview import CLIP_IMAGE_IDS, ClipCoverRenderer, ClipIntroService
+from .clipview import CLIP_IMAGE_IDS, ClipCoverRenderer
 from .clips import available as clips_available
 from .theme import C, PALETTES, THEME_NAMES, css_variables as theme_css_variables, label as theme_label, set_theme
 from .config import AppConfig
@@ -321,12 +321,6 @@ class SortModal(ModalScreen[str | None]):
             lv.action_select_cursor()
 
 
-CLIP_INTRO_MODES = [
-    ("off", "Off"),
-    ("clip", "Only when the clip is on"),
-    ("on", "Always"),
-]
-
 REPEAT_MODES = [("off", "Off"), ("all", "All"), ("one", "One")]
 TOGGLE_MODES = [("off", "Off"), ("on", "On")]
 
@@ -370,8 +364,6 @@ class SettingsModal(ModalScreen[None]):
 
     ROWS = [
         ("theme", "Theme"),
-        ("clip_intro", "See clip intro"),
-        ("clip_intro_seconds", "Clip intro length"),
         ("shuffle", "Shuffle"),
         ("repeat", "Repeat"),
         ("volume", "Volume"),
@@ -386,10 +378,6 @@ class SettingsModal(ModalScreen[None]):
     def _choices(self, key: str) -> list[str]:
         if key == "theme":
             return list(THEME_NAMES)
-        if key == "clip_intro":
-            return [k for k, _ in CLIP_INTRO_MODES]
-        if key == "clip_intro_seconds":
-            return [str(v) for v in (5, 10, 15, 20, 30, 45)]
         if key == "shuffle":
             return [k for k, _ in TOGGLE_MODES]
         if key == "repeat":
@@ -405,16 +393,12 @@ class SettingsModal(ModalScreen[None]):
         value = self._value(key)
         if key == "theme":
             shown = theme_label(value)
-        elif key == "clip_intro":
-            shown = dict(CLIP_INTRO_MODES).get(value, value.title())
         elif key == "shuffle":
             shown = dict(TOGGLE_MODES).get(value, value.title())
         elif key == "repeat":
             shown = dict(REPEAT_MODES).get(value, value.title())
         elif key == "volume":
             shown = f"{value}%"
-        elif key == "clip_intro_seconds":
-            shown = f"{value} s"
         else:
             shown = value
         return f"‹ {shown} ›"
@@ -549,7 +533,7 @@ class HelpModal(ModalScreen[None]):
         "  c  (or Ctrl+Shift+C)  Show the YouTube clip in the now-playing cover\n"
         "  , / .  { / }          Nudge clip offset by ±0.1s / ±1s (saved per track)\n"
         "  u / C                 Paste a YouTube URL / pick another search result\n"
-        "  i                     Settings (theme, clip intro, shuffle, repeat, volume)\n"
+        "  i                     Settings (theme, shuffle, repeat, volume)\n"
     )
 
     def __init__(self) -> None:
@@ -1089,9 +1073,6 @@ class SwingMusicApp(App):
         self.mpris = MPRISService(self.player)
         # Renders the YouTube clip in place of the now-playing cover (toggled with "c").
         self.clip_renderer = ClipCoverRenderer(self)
-        # Plays the clip's intro when a track starts (setting: clip_intro).
-        self.clip_intro = ClipIntroService(self)
-        self.clip_intro.mode = getattr(self.cfg, "clip_intro", "off")
         # Activate the saved colour palette before the stylesheet is built.
         self.cfg.theme = set_theme(getattr(self.cfg, "theme", "midnight"))
 
@@ -1190,7 +1171,6 @@ class SwingMusicApp(App):
 
     def on_mount(self) -> None:
         self.mpris.start()
-        self.clip_intro.start()
         table = self.query_one("#content-table", DataTable)
         table.zebra_stripes = False
         table.focus()
@@ -2467,16 +2447,12 @@ class SwingMusicApp(App):
     def setting_value(self, key: str) -> str:
         if key == "theme":
             return self.cfg.theme
-        if key == "clip_intro":
-            return self.cfg.clip_intro
         if key == "shuffle":
             return "on" if self.player.shuffle else "off"
         if key == "repeat":
             return self.player.repeat
         if key == "volume":
             return str(int(self.player.volume))
-        if key == "clip_intro_seconds":
-            return str(int(getattr(self.cfg, "clip_intro_seconds", 10)))
         return ""
 
     def apply_setting(self, key: str, value: str) -> None:
@@ -2488,12 +2464,6 @@ class SwingMusicApp(App):
                 self._load_current_view()
             except Exception:
                 pass
-        elif key == "clip_intro":
-            self.cfg.clip_intro = value
-            self.clip_intro.mode = value
-            self._set_status(
-                f"See clip intro: [{C.accent}]{dict(CLIP_INTRO_MODES).get(value, value)}[/]"
-            )
         elif key == "shuffle":
             want = value == "on"
             if self.player.shuffle != want:
@@ -2510,9 +2480,6 @@ class SwingMusicApp(App):
                     break
                 self.player.cycle_repeat()
             self.cfg.repeat = self.player.repeat
-        elif key == "clip_intro_seconds":
-            self.cfg.clip_intro_seconds = int(value)
-            self._set_status(f"Clip intro length: [{C.accent}]{int(value)} s[/]")
         elif key == "volume":
             self.player.set_volume(int(value))
             self.cfg.volume = int(value)
@@ -2555,7 +2522,6 @@ class SwingMusicApp(App):
         self.push_screen(LyricsModal(self.api, track, self.player))
 
     def action_quit_app(self) -> None:
-        self.clip_intro.stop()
         self.clip_renderer.stop()
         self._push_navidrome_sync()
         self.player.shutdown()
@@ -2568,7 +2534,6 @@ def run() -> None:
     try:
         app.run()
     finally:
-        app.clip_intro.stop()
         app.clip_renderer.stop()
         app.player.shutdown()
         app.mpris.stop()

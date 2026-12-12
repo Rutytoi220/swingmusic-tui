@@ -209,6 +209,11 @@ by 1 s; the offset is saved per track in
 `~/.config/swingmusic-tui/clips.json`. Seeks (`[` / `]`) and track skips are
 followed automatically — the clip resyncs itself.
 
+The first time a clip is used its offset is detected automatically by
+comparing the song's audio with the clip's audio (loudness envelopes); the
+detected shift is stored in `clips.json`. Nudge it by hand with `,` / `.` if
+a particular video still looks slightly off.
+
 Playback is driven off the song clock rather than a wall clock: frames are
 held or dropped by a few milliseconds to stay locked to the audio, ffmpeg's
 stream-open latency is measured and compensated, and the playing position is
@@ -224,53 +229,6 @@ Keys while the clip is on:
 - `Space`, `n` / `p`, `[` / `]` — pause, skip and seek as usual
 - `i` — settings
 
-### Settings
-
-Press `i` for the settings screen. Every row is a switcher — `j`/`k` to move,
-`h`/`l` (or `Enter`) to change the value in place:
-
-| Setting | Values |
-| --- | --- |
-| Theme | Midnight, Nord, Gruvbox, Catppuccin |
-| See clip intro | Off, Only when the clip is on, Always |
-| Clip intro length | 5–45 s (default 10) |
-| Shuffle | Off / On |
-| Repeat | Off / All / One |
-| Volume | 0–100% |
-
-Changes apply immediately and are saved to `config.json` (`theme`,
-`clip_intro`, `clip_intro_seconds`, `shuffle`, `repeat`, `volume`).
-
-Themes recolour the whole interface — panels, borders, selection, accents and
-the Rich markup (status line, markers, progress bar) come from a single
-palette, so nothing is left in the old colours.
-
-### Clip intro
-
-Music videos often open with something before the music: a lead-in, a cold
-open, or just the intro of the song. Press `i` and pick how it should play
-when a track starts:
-
-- **Off** — the clip jumps straight to the music.
-- **Only when the clip is on** — the intro plays only while the cover clip is
-  shown.
-- **Always** — the intro plays even with the clip off (its audio only).
-
-While the intro plays the song is held at 0:00 and the **clip plays from 0:00
-with its own audio** (and video, when the cover clip is on). When the intro
-ends the clip is muted and the downloaded song starts **from the point the
-clip reached** — so nothing is heard twice and the two stay in sync.
-
-How long is the intro? `Clip intro length` (default 10 s) sets it; if the
-video genuinely starts later than the song (a real lead-in, detected
-automatically from the audio), the lead-in wins so nothing of the video is
-skipped. The song then resumes at `clip length − lead-in`.
-
-The sync offset is detected automatically the first time a clip is used: the
-song's audio and the clip's audio are compared (loudness envelopes) and the
-shift that aligns them is stored in `clips.json`. That also means clips start
-already in sync, and you can still fine-tune by ear with `,` / `.`.
-
 The first time a track is opened the best search result is used automatically;
 `clips.json` remembers your choice. Searches prefer real music videos: uploads
 that only show a static album cover (official audio, lyric videos, YouTube's
@@ -282,6 +240,25 @@ terminal that supports the kitty graphics protocol.
 If YouTube asks yt-dlp to sign in (bot check), export browser cookies in
 Netscape format to `~/.config/swingmusic-tui/cookies.txt`; they are picked up
 automatically.
+
+## Settings
+
+Press `i` for the settings screen. Every row is a switcher — `j`/`k` to move,
+`h`/`l` (or `Enter`) to change the value in place:
+
+| Setting | Values |
+| --- | --- |
+| Theme | Midnight, Nord, Gruvbox, Catppuccin |
+| Shuffle | Off / On |
+| Repeat | Off / All / One |
+| Volume | 0–100% |
+
+Changes apply immediately and are saved to `config.json` (`theme`,
+`shuffle`, `repeat`, `volume`).
+
+Themes recolour the whole interface — panels, borders, selection, accents and
+the Rich markup (status line, markers, progress bar) come from a single
+palette, so nothing is left in the old colours.
 
 ## Configuration
 

@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest import mock
 
 from swingmusic_tui import clips
-from swingmusic_tui.clipview import frame_dims, intro_span, layout_grid
+from swingmusic_tui.clipview import frame_dims, layout_grid
 
 
 class ClipCacheTests(unittest.TestCase):
@@ -228,58 +228,6 @@ class StaticDetectionTests(unittest.TestCase):
     def test_unknown_when_frames_unavailable(self) -> None:
         with mock.patch.object(clips, "_frame", return_value=None):
             self.assertIsNone(clips.looks_static("url", 200.0))
-
-
-class IntroSpanTests(unittest.TestCase):
-    def test_clip_without_lead_in_uses_configured_length(self) -> None:
-        # Music starts at 0.2s: play 10s of the clip, resume the song at ~9.8s.
-        length, handover = intro_span(0.2, 10.0)
-        self.assertEqual(length, 10.0)
-        self.assertAlmostEqual(handover, 9.8)
-
-    def test_real_lead_in_wins(self) -> None:
-        # A 25s lead-in must be played in full; the song then starts at 0.
-        length, handover = intro_span(25.0, 10.0)
-        self.assertEqual(length, 25.0)
-        self.assertEqual(handover, 0.0)
-
-    def test_short_lead_in_is_ignored(self) -> None:
-        length, handover = intro_span(1.5, 5.0)
-        self.assertEqual(length, 5.0)
-        self.assertAlmostEqual(handover, 3.5)
-
-    def test_zero_length(self) -> None:
-        self.assertEqual(intro_span(0.0, 0.0), (0.0, 0.0))
-
-
-class IntroServiceTests(unittest.TestCase):
-    def _service(self, mode: str, clip_on: bool = False):
-        from swingmusic_tui.clipview import ClipIntroService
-
-        class App:
-            class clip_renderer:
-                on = clip_on
-
-        svc = ClipIntroService.__new__(ClipIntroService)
-        svc.app = App()
-        svc.mode = mode
-        svc.active = False
-        svc.started_at = 0.0
-        return svc
-
-    def test_mode_allows(self) -> None:
-        self.assertFalse(self._service("off")._mode_allows())
-        self.assertFalse(self._service("off", clip_on=True)._mode_allows())
-        self.assertFalse(self._service("clip", clip_on=False)._mode_allows())
-        self.assertTrue(self._service("clip", clip_on=True)._mode_allows())
-        self.assertTrue(self._service("on", clip_on=False)._mode_allows())
-
-    def test_elapsed_only_while_active(self) -> None:
-        svc = self._service("on")
-        self.assertIsNone(svc.elapsed())
-        svc.active = True
-        svc.started_at = time.monotonic() - 2.0
-        self.assertGreaterEqual(svc.elapsed() or 0.0, 1.9)
 
 
 class OffsetEstimateTests(unittest.TestCase):

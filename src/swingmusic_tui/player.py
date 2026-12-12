@@ -591,10 +591,6 @@ class AudioPlayer:
             self.position = target
             self._notify()
 
-    def stream_url(self, track: Track) -> str:
-        """Local authenticated proxy URL for a track's audio (usable by ffmpeg)."""
-        return self._proxy.register(track)
-
     def set_volume(self, vol: int) -> None:
         with self._lock:
             self.volume = max(0, min(100, vol))
