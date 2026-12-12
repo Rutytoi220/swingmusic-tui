@@ -257,6 +257,9 @@ class ClipCoverRenderer:
         self._aspect: float | None = None
         self._lag: float = 0.0  # measured ffmpeg startup latency, used for sync
         self._lag_attempts: int = 0
+        self._seek_mode: int = 0  # 0 = input seek, 1 = output seek (fallback)
+        self._fail_streak: int = 0
+        self._cover_error: bool = False
 
         # (cols, rows, visible, pixel_width, pixel_height) of the cover panel.
         self._state: tuple[int, int, bool, int, int] | None = None
@@ -288,6 +291,9 @@ class ClipCoverRenderer:
             return
         self._running = True
         self._ui_thread_id = threading.get_ident()
+        self._seek_mode = 0
+        self._fail_streak = 0
+        self._cover_error = False
         # Fresh events per run so a winding-down thread from a previous
         # toggle can't be revived by clearing the current ones.
         stop = self._stop = threading.Event()
@@ -400,12 +406,24 @@ class ClipCoverRenderer:
         self._frame_parity ^= 1
         image_id = CLIP_IMAGE_IDS[self._frame_parity]
         payload = kitty_png_payload(png, image_id, cols, rows)
-        if payload:
-            self.app._terminal_write(payload)
+        if not payload:
+            self._note_cover_error("could not encode the kitty payload")
+            return
+        self.app._terminal_write(payload)
         try:
             self.app.query_one("#qnp-cover", Static).update(
                 kitty_placeholder(image_id, cols, rows)
             )
+        except Exception as exc:
+            self._note_cover_error(f"cannot update the cover panel ({type(exc).__name__})")
+
+    def _note_cover_error(self, message: str) -> None:
+        """Surface a cover-update failure once instead of silently doing nothing."""
+        if self._cover_error:
+            return
+        self._cover_error = True
+        try:
+            self.app._set_status(f"[#8c52ff]clip[/]  •  [b]error:[/] {message}")
         except Exception:
             pass
 
@@ -425,16 +443,15 @@ class ClipCoverRenderer:
             f"fps={FPS},scale={width}:{height}:force_original_aspect_ratio=decrease,"
             f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1"
         )
-        cmd = [
-            "ffmpeg",
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-ss",
-            f"{max(0.0, start):.3f}",
-            "-i",
-            stream,
+        seek = ["-ss", f"{max(0.0, start):.3f}"]
+        cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error"]
+        if self._seek_mode == 0:
+            # Fast input seek (default).
+            cmd += seek + ["-i", stream]
+        else:
+            # Slower but more compatible output seek, used after a failure.
+            cmd += ["-i", stream] + seek
+        cmd += [
             "-an",
             "-sn",
             "-dn",
@@ -450,8 +467,26 @@ class ClipCoverRenderer:
             cmd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
         )
+
+    @staticmethod
+    def _read_stderr(proc: subprocess.Popen[bytes]) -> str:
+        """Reap ``proc`` and return its last stderr line (readable explanation)."""
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=1.0)
+        except Exception:
+            pass
+        try:
+            data = proc.stderr.read() if proc.stderr is not None else b""
+        except Exception:
+            data = b""
+        text = (data or b"").decode("utf-8", "replace").strip()
+        return text.splitlines()[-1][:140] if text else ""
 
     @staticmethod
     def _kill(proc: subprocess.Popen[bytes] | None) -> None:
@@ -491,6 +526,8 @@ class ClipCoverRenderer:
                 self._aspect = None
                 self._lag = 0.0
                 self._lag_attempts = 0
+                self._seek_mode = 0
+                self._fail_streak = 0
                 self._post(self._refresh_status)
 
             if self._entry is None:
@@ -569,14 +606,24 @@ class ClipCoverRenderer:
                 assert proc.stdout is not None
                 if self.player.is_paused:
                     # Paused: decode one frame at the song position and hold it.
-                    buf = proc.stdout.read(frame_w * frame_h * 3)
-                    if buf and len(buf) == frame_w * frame_h * 3:
-                        try:
-                            png = self._encode(buf, frame_w, frame_h)
-                        except Exception:
-                            png = None
-                        if png is not None:
-                            self._post(self._show_frame, png)
+                    frame_bytes = frame_w * frame_h * 3
+                    buf = proc.stdout.read(frame_bytes)
+                    if not buf or len(buf) < frame_bytes:
+                        err = self._read_stderr(proc)
+                        self._fail_streak += 1
+                        self._seek_mode = 1 - self._seek_mode
+                        self._stream = None  # force a fresh resolve next time
+                        self._set_status(f"Clip failed: {err or 'ffmpeg produced no frame'}")
+                        stop.wait(0.5 if self._fail_streak < 3 else 6.0)
+                        continue
+                    self._fail_streak = 0
+                    try:
+                        png = self._encode(buf, frame_w, frame_h)
+                    except Exception as exc:
+                        self._set_status(f"Clip encode failed: {exc}")
+                        stop.wait(2.0)
+                        continue
+                    self._post(self._show_frame, png)
                     self._set_status("Paused")
                     last_check = time.monotonic()
                     while not stop.is_set():
@@ -602,6 +649,7 @@ class ClipCoverRenderer:
                 started = time.monotonic()
                 first_frame = True
                 respawning = False
+                failed = False
                 while not stop.is_set():
                     if restart.is_set():
                         break
@@ -631,6 +679,18 @@ class ClipCoverRenderer:
 
                     buf = proc.stdout.read(frame_bytes)
                     if not buf or len(buf) < frame_bytes:
+                        if frame_idx == 0:
+                            # No frame at all: ffmpeg died. Report why and retry
+                            # with the other seek strategy.
+                            err = self._read_stderr(proc)
+                            self._fail_streak += 1
+                            self._seek_mode = 1 - self._seek_mode
+                            self._stream = None  # force a fresh resolve next time
+                            self._set_status(
+                                f"Clip failed: {err or 'ffmpeg produced no frame'}"
+                            )
+                            failed = True
+                            stop.wait(0.5 if self._fail_streak < 3 else 6.0)
                         break
                     if first_frame:
                         # ffmpeg needs a moment to open the stream and seek;
@@ -638,6 +698,7 @@ class ClipCoverRenderer:
                         # and the clip stays aligned with the song. Cap the
                         # retries so jittery startup times can't loop forever.
                         first_frame = False
+                        self._fail_streak = 0
                         lag = time.monotonic() - spawned_at
                         applied = self._lag
                         self._lag = lag
@@ -656,7 +717,7 @@ class ClipCoverRenderer:
                     self._post(self._show_frame, png)
                     frame_idx += 1
 
-                if frame_idx == 0 and not respawning and not stop.is_set():
+                if frame_idx == 0 and not respawning and not failed and not stop.is_set():
                     self._set_status("Clip ended")
                     stop.wait(2.0)
             finally:
