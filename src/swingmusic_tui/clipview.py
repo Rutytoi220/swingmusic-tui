@@ -539,7 +539,7 @@ class ClipCoverRenderer:
         """
         if self._prefetching or not self.player.is_playing or self.player.is_paused:
             return
-        if self._song_position() < 20:
+        if self._song_position() < 6:
             return
         key = clips.track_key(self._track) if self._track is not None else ""
         if not key or self._prefetched == key:
