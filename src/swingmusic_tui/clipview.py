@@ -504,6 +504,15 @@ class ClipCoverRenderer:
     # -- playback pump --------------------------------------------------
 
     def _pump(self, stop: threading.Event, restart: threading.Event) -> None:
+        try:
+            self._pump_loop(stop, restart)
+        except BaseException as exc:  # never die silently with the cover stale
+            import traceback
+
+            traceback.print_exc()
+            self._set_status(f"Clip crashed: {type(exc).__name__}: {exc}")
+
+    def _pump_loop(self, stop: threading.Event, restart: threading.Event) -> None:
         while not stop.is_set():
             restart.clear()
 
