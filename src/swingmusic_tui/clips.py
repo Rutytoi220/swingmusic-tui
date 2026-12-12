@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -172,11 +173,24 @@ def search(query: str, limit: int = 6) -> list[ClipResult]:
     return results
 
 
+_STREAM_CACHE: dict[str, tuple[str, float]] = {}
+_STREAM_LOCK = threading.Lock()
+STREAM_TTL = 600.0  # googlevideo URLs are good for hours; be conservative
+
+
 def resolve_stream(url: str) -> str:
     """Resolve a watch URL to a direct video stream URL for ffmpeg.
 
+    Results are memoised for a few minutes so the prefetch warms them up and
+    switching to a prepared track does not wait on yt-dlp at all.
+
     Raises RuntimeError with a readable message when yt-dlp cannot resolve it.
     """
+    now = time.monotonic()
+    with _STREAM_LOCK:
+        cached = _STREAM_CACHE.get(url)
+        if cached is not None and now - cached[1] < STREAM_TTL:
+            return cached[0]
     if not shutil.which("yt-dlp"):
         raise RuntimeError("yt-dlp is not installed")
     cmd = _ytdlp() + [
@@ -196,6 +210,8 @@ def resolve_stream(url: str) -> str:
     for line in (proc.stdout or "").splitlines():
         line = line.strip()
         if line.startswith("http://") or line.startswith("https://"):
+            with _STREAM_LOCK:
+                _STREAM_CACHE[url] = (line, time.monotonic())
             return line
     raise RuntimeError("yt-dlp returned no stream URL")
 

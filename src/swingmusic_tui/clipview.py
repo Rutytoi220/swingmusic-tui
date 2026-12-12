@@ -259,12 +259,12 @@ class ClipCoverRenderer:
         self._stream_at: float = 0.0
         self._aspect: float | None = None
         self._lag: float = 0.0  # measured ffmpeg startup latency, used for sync
-        self._lag_attempts: int = 0
         self._seek_mode: int = 0  # 0 = input seek, 1 = output seek (fallback)
         self._fail_streak: int = 0
         self._cover_error: bool = False
         self._prefetching: bool = False
         self._syncing: bool = False
+        self._log_path = Path.home() / ".config" / "swingmusic-tui" / "clip.log"
         self._prefetched: str = ""
         # Song clock interpolation: the cvlc backend reports whole seconds, so
         # the raw position jumps by 1s. Extrapolate from the last change instead.
@@ -302,6 +302,12 @@ class ClipCoverRenderer:
     def start(self) -> None:
         if self._running:
             return
+        try:
+            self._log_path.parent.mkdir(parents=True, exist_ok=True)
+            self._log_path.write_text("", encoding="utf-8")
+        except Exception:
+            pass
+        self._log("start")
         self._running = True
         self._ui_thread_id = threading.get_ident()
         self._seek_mode = 0
@@ -320,6 +326,7 @@ class ClipCoverRenderer:
     def stop(self) -> None:
         if not self._running:
             return
+        self._log("stop")
         self._running = False
         self._stop.set()
         self._kill(self._proc)
@@ -348,6 +355,14 @@ class ClipCoverRenderer:
 
     # -- thread marshalling ---------------------------------------------
 
+    def _log(self, message: str) -> None:
+        """Append a line to clip.log (reset on start) so stalls are visible."""
+        try:
+            with open(self._log_path, "a", encoding="utf-8") as handle:
+                handle.write(f"{time.strftime('%H:%M:%S')} {message}\n")
+        except Exception:
+            pass
+
     def _post(self, fn, *args) -> None:
         if self._ui_thread_id is not None and threading.get_ident() == self._ui_thread_id:
             try:
@@ -372,13 +387,13 @@ class ClipCoverRenderer:
     def _refresh_status(self) -> None:
         if not self._running:
             return
-        parts = ["[#8c52ff]clip[/]"]
+        state = self._status or "Starting…"
+        parts = [f"[#8c52ff]clip[/] [b]{state}[/]"]
         if self._entry is not None:
-            parts.append(self._entry.title or self._entry.url)
-        parts.append(f"offset {clips.format_offset(self._offset)}")
-        if self._status:
-            parts.append(f"[dim]{self._status}[/]")
-        parts.append("[dim], . ±0.1s · { } ±1s · u URL · C source · c off[/]")
+            title = self._entry.title or self._entry.url
+            parts.append(title[:34] + ("…" if len(title) > 34 else ""))
+        parts.append(clips.format_offset(self._offset))
+        parts.append("[dim], . ±0.1s · { } ±10s? · u URL · C source · c off[/]")
         try:
             self.app._set_status("  •  ".join(parts))
         except Exception:
@@ -418,14 +433,21 @@ class ClipCoverRenderer:
         so it runs in the background and the clip starts right away.
         """
         key = clips.track_key(track)
+        started = time.monotonic()
         cached = clips.get(key)
         if cached is not None and cached.verified:
+            self._log(f"lookup {key}: cached ({cached.title[:40]})")
             if not cached.synced:
                 self._start_offset_sync(track, cached, key)
             return cached
         song_url, song_headers = self.app.clip_song_source(track)
+        self._log(f"lookup {key}: searching…")
         self._set_status("Searching YouTube…")
         entry = clips.prepare_entry(track, song_url, song_headers, sync=False)
+        self._log(
+            f"lookup {key}: {'found ' + entry.title[:40] if entry else 'nothing'} "
+            f"in {time.monotonic() - started:.1f}s"
+        )
         if entry is not None and not entry.synced:
             self._start_offset_sync(track, entry, key)
         if self._stop.is_set():
@@ -652,7 +674,6 @@ class ClipCoverRenderer:
                 self._stream = None
                 self._aspect = None
                 self._lag = 0.0
-                self._lag_attempts = 0
                 self._seek_mode = 0
                 self._fail_streak = 0
                 self._post(self._refresh_status)
@@ -677,11 +698,16 @@ class ClipCoverRenderer:
                 or time.monotonic() - self._stream_at > 600
             ):
                 try:
+                    began = time.monotonic()
                     self._stream = clips.resolve_stream(self._entry.url)
                     self._stream_url = self._entry.url
                     self._stream_at = time.monotonic()
                     self._aspect = clips.probe_aspect(self._stream)
+                    self._log(
+                        f"resolved in {time.monotonic() - began:.1f}s (aspect {self._aspect})"
+                    )
                 except Exception as exc:
+                    self._log(f"resolve failed: {exc}")
                     self._stream = None
                     self._set_status(f"Clip unavailable: {exc}")
                     stop.wait(4.0)
@@ -710,6 +736,10 @@ class ClipCoverRenderer:
             )
             self._size = (grid_cols, grid_rows)
             self._frame_px = (frame_w, frame_h)
+            self._log(
+                f"panel {panel_cols}x{panel_rows} -> grid {grid_cols}x{grid_rows} "
+                f"frame {frame_w}x{frame_h}"
+            )
 
             if restart.is_set() or stop.is_set():
                 continue
@@ -738,6 +768,7 @@ class ClipCoverRenderer:
             watchdog.daemon = True
             watchdog.start()
 
+            self._log(f"spawned ffmpeg at {video_start:.2f}s ({self._seek_mode=})")
             try:
                 assert proc.stdout is not None
                 if still:
@@ -818,6 +849,7 @@ class ClipCoverRenderer:
                             # No frame at all: ffmpeg died. Report why and retry
                             # with the other seek strategy.
                             err_text = self._read_stderr(proc)
+                            self._log(f"no frame: {err_text or 'ffmpeg produced nothing'}")
                             self._fail_streak += 1
                             self._seek_mode = 1 - self._seek_mode
                             self._stream = None  # force a fresh resolve next time
@@ -829,20 +861,15 @@ class ClipCoverRenderer:
                         break
                     frame_idx += 1
                     if first_frame:
-                        # ffmpeg needs a moment to open the stream and seek;
-                        # measure it so the next spawn starts ahead by that much
-                        # and the clip stays aligned with the song. Cap the
-                        # retries so jittery startup times can't loop forever.
+                        # ffmpeg needs a moment to open the stream and seek.
+                        # Remember it for the next spawn and simply catch up by
+                        # dropping frames below: respawning here used to restart
+                        # the clip two or three times per track.
                         first_frame = False
+                        self._log(f"first frame after {time.monotonic() - spawned_at:.1f}s")
                         watchdog.cancel()
                         self._fail_streak = 0
-                        lag = time.monotonic() - spawned_at
-                        applied = self._lag
-                        self._lag = lag
-                        if abs(lag - applied) > 0.35 and self._lag_attempts < 2:
-                            self._lag_attempts += 1
-                            respawning = True
-                            break
+                        self._lag = time.monotonic() - spawned_at
                     if err < -0.06:
                         # Behind the song: drop this frame to catch up (a few
                         # frames at most, so the skip is imperceptible).
