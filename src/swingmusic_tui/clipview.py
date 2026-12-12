@@ -264,6 +264,7 @@ class ClipCoverRenderer:
         self._fail_streak: int = 0
         self._cover_error: bool = False
         self._prefetching: bool = False
+        self._syncing: bool = False
         self._prefetched: str = ""
         # Song clock interpolation: the cvlc backend reports whole seconds, so
         # the raw position jumps by 1s. Extrapolate from the last change instead.
@@ -411,16 +412,52 @@ class ClipCoverRenderer:
         return clips.track_key(track)
 
     def _lookup(self, track: Track) -> clips.ClipEntry | None:
-        """Pick/verify/sync the clip for a track (cached after the first time)."""
-        cached = clips.get(clips.track_key(track))
-        if cached is not None and cached.verified and cached.synced:
+        """Pick/verify the clip for a track (cached after the first time).
+
+        The sync offset is *not* awaited here: the audio analysis can be slow,
+        so it runs in the background and the clip starts right away.
+        """
+        key = clips.track_key(track)
+        cached = clips.get(key)
+        if cached is not None and cached.verified:
+            if not cached.synced:
+                self._start_offset_sync(track, cached, key)
             return cached
         song_url, song_headers = self.app.clip_song_source(track)
-        self._set_status("Preparing clip…")
-        entry = clips.prepare_entry(track, song_url, song_headers)
+        self._set_status("Searching YouTube…")
+        entry = clips.prepare_entry(track, song_url, song_headers, sync=False)
+        if entry is not None and not entry.synced:
+            self._start_offset_sync(track, entry, key)
         if self._stop.is_set():
             return None
         return entry
+
+    def _start_offset_sync(self, track: Track, entry: clips.ClipEntry, key: str) -> None:
+        """Estimate the clip's sync offset in the background, then re-align."""
+        if self._syncing:
+            return
+        self._syncing = True
+
+        def worker() -> None:
+            try:
+                song_url, song_headers = self.app.clip_song_source(track)
+                estimate = clips.estimate_offset(
+                    entry.url, song_url, float(getattr(track, "duration", 0) or 0),
+                    song_headers=song_headers,
+                )
+                if estimate is not None and abs(estimate - entry.offset) >= 0.4:
+                    entry.offset = round(estimate, 1)
+                    if self._entry is entry:  # still the clip on screen
+                        self._offset = entry.offset
+                        self._restart.set()
+                entry.synced = True
+                clips.put(key, entry)
+            except Exception:
+                pass
+            finally:
+                self._syncing = False
+
+        threading.Thread(target=worker, name="swtui-clip-sync", daemon=True).start()
 
     # -- frames ---------------------------------------------------------
 
@@ -557,7 +594,7 @@ class ClipCoverRenderer:
         def worker() -> None:
             try:
                 song_url, song_headers = self.app.clip_song_source(upcoming)
-                clips.prepare_entry(upcoming, song_url, song_headers)
+                clips.prepare_entry(upcoming, song_url, song_headers, sync=False)
             except Exception:
                 pass
             finally:

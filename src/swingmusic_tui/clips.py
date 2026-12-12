@@ -149,7 +149,7 @@ def search(query: str, limit: int = 6) -> list[ClipResult]:
         f"ytsearch{limit}:{query}",
     ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
     except Exception:
         return []
     results: list[ClipResult] = []
@@ -187,7 +187,7 @@ def resolve_stream(url: str) -> str:
         url,
     ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError("yt-dlp timed out") from exc
     if proc.returncode != 0:
@@ -372,7 +372,7 @@ def _frame(stream: str, at: float, size: int = 64) -> bytes | None:
         "pipe:1",
     ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, timeout=20)
+        proc = subprocess.run(cmd, capture_output=True, timeout=15)
     except Exception:
         return None
     data = proc.stdout or b""
@@ -415,7 +415,7 @@ def resolve_audio(url: str) -> str:
         raise RuntimeError("yt-dlp is not installed")
     cmd = _ytdlp() + ["--no-playlist", "-f", "ba/b", "-g", url]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError("yt-dlp timed out") from exc
     if proc.returncode != 0:
@@ -448,7 +448,7 @@ def _envelope(stream: str, seconds: float, headers: str = "") -> list[float]:
         "pipe:1",
     ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, timeout=60)
+        proc = subprocess.run(cmd, capture_output=True, timeout=20)
     except Exception:
         return []
     data = proc.stdout or b""
@@ -469,8 +469,8 @@ def estimate_offset(
     song_url: str,
     duration: float = 0.0,
     song_headers: str = "",
-    max_lag: float = 90.0,
-    window: float = 40.0,
+    max_lag: float = 45.0,
+    window: float = 30.0,
 ) -> float | None:
     """Estimate how far into the video the song starts (its lead-in).
 
@@ -521,7 +521,7 @@ def estimate_offset(
 
 
 def prepare_entry(
-    track, song_url: str = "", song_headers: str = ""
+    track, song_url: str = "", song_headers: str = "", sync: bool = True
 ) -> ClipEntry | None:
     """Return a ready clip for a track: picked, verified and sync-aligned.
 
@@ -588,7 +588,7 @@ def prepare_entry(
         entry.verified = True
         put(key, entry)
 
-    if not entry.synced:
+    if sync and not entry.synced:
         if entry.offset < 1.0 and song_url:
             estimate = estimate_offset(
                 entry.url, song_url, duration, song_headers=song_headers
