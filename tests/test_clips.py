@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest import mock
 
 from swingmusic_tui import clips
-from swingmusic_tui.clipview import frame_dims, layout_grid
+from swingmusic_tui.clipview import frame_dims, intro_span, layout_grid
 
 
 class ClipCacheTests(unittest.TestCase):
@@ -230,6 +230,28 @@ class StaticDetectionTests(unittest.TestCase):
             self.assertIsNone(clips.looks_static("url", 200.0))
 
 
+class IntroSpanTests(unittest.TestCase):
+    def test_clip_without_lead_in_uses_configured_length(self) -> None:
+        # Music starts at 0.2s: play 10s of the clip, resume the song at ~9.8s.
+        length, handover = intro_span(0.2, 10.0)
+        self.assertEqual(length, 10.0)
+        self.assertAlmostEqual(handover, 9.8)
+
+    def test_real_lead_in_wins(self) -> None:
+        # A 25s lead-in must be played in full; the song then starts at 0.
+        length, handover = intro_span(25.0, 10.0)
+        self.assertEqual(length, 25.0)
+        self.assertEqual(handover, 0.0)
+
+    def test_short_lead_in_is_ignored(self) -> None:
+        length, handover = intro_span(1.5, 5.0)
+        self.assertEqual(length, 5.0)
+        self.assertAlmostEqual(handover, 3.5)
+
+    def test_zero_length(self) -> None:
+        self.assertEqual(intro_span(0.0, 0.0), (0.0, 0.0))
+
+
 class IntroServiceTests(unittest.TestCase):
     def _service(self, mode: str, clip_on: bool = False):
         from swingmusic_tui.clipview import ClipIntroService
@@ -258,6 +280,81 @@ class IntroServiceTests(unittest.TestCase):
         svc.active = True
         svc.started_at = time.monotonic() - 2.0
         self.assertGreaterEqual(svc.elapsed() or 0.0, 1.9)
+
+
+class OffsetEstimateTests(unittest.TestCase):
+    def test_estimate_aligns_shifted_envelopes(self) -> None:
+        video = [0.0] * 30 + [1.0, 2.0, 3.0, 1.0, 2.0, 4.0, 1.0, 0.5] * 40
+        song = [1.0, 2.0, 3.0, 1.0, 2.0, 4.0, 1.0, 0.5] * 20
+        with mock.patch.object(clips, "resolve_audio", return_value="v"), \
+             mock.patch.object(clips, "_envelope", side_effect=[song, video]):
+            offset = clips.estimate_offset("url", "song")
+        self.assertIsNotNone(offset)
+        self.assertAlmostEqual(offset, 3.0, delta=0.5)
+
+    def test_unconvincing_match_returns_none(self) -> None:
+        song = [float(i % 7) for i in range(300)]
+        video = [float((i * 13) % 11) for i in range(1200)]
+        with mock.patch.object(clips, "resolve_audio", return_value="v"), \
+             mock.patch.object(clips, "_envelope", side_effect=[song, video]):
+            self.assertIsNone(clips.estimate_offset("url", "song"))
+
+    def test_resolve_failure_returns_none(self) -> None:
+        with mock.patch.object(clips, "resolve_audio", side_effect=RuntimeError("x")):
+            self.assertIsNone(clips.estimate_offset("url", "song"))
+
+
+class PrepareEntryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "clips.json"
+        patch = mock.patch.object(clips, "CLIPS_FILE", self.path)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    class T:
+        trackhash = "h1"
+        title = "Song"
+        artists = "Artist"
+        duration = 200
+
+    def test_prepare_sets_verified_and_synced(self) -> None:
+        result = clips.ClipResult(video_id="dQw4w9WgXcQ", title="Song (Official Video)",
+                                  channel="ArtistVEVO", duration=200)
+        with mock.patch.object(clips, "search", return_value=[result]), \
+             mock.patch.object(clips, "resolve_stream", return_value="stream"), \
+             mock.patch.object(clips, "looks_static", return_value=False), \
+             mock.patch.object(clips, "estimate_offset", return_value=7.6):
+            entry = clips.prepare_entry(self.T(), "song-url")
+        self.assertIsNotNone(entry)
+        self.assertTrue(entry.verified)
+        self.assertTrue(entry.synced)
+        self.assertEqual(entry.offset, 7.6)
+        cached = clips.get("h1")
+        self.assertEqual(cached.offset, 7.6)
+        self.assertTrue(cached.synced)
+
+    def test_prepare_skips_static_uploads(self) -> None:
+        static = clips.ClipResult(video_id="aaaaaaaaaaa", title="Song", channel="Artist - Topic", duration=200)
+        good = clips.ClipResult(video_id="bbbbbbbbbbb", title="Song [Music Video]", channel="Chan", duration=200)
+        ranked = clips.rank([static, good], "Song", "Artist", 200.0)
+        self.assertEqual(ranked[0].video_id, "bbbbbbbbbbb")
+        # The best-ranked upload turns out to be a static image: fall through.
+        with mock.patch.object(clips, "search", return_value=[static, good]), \
+             mock.patch.object(clips, "resolve_stream", return_value="stream"), \
+             mock.patch.object(clips, "looks_static", side_effect=[True, False]), \
+             mock.patch.object(clips, "estimate_offset", return_value=None):
+            entry = clips.prepare_entry(self.T(), "song-url")
+        self.assertEqual(entry.video_id, ranked[1].video_id)
+
+    def test_manual_offset_is_kept(self) -> None:
+        clips.put("h1", clips.ClipEntry(url="https://youtu.be/aaaaaaaaaaa", offset=4.0,
+                                        verified=True, synced=True))
+        with mock.patch.object(clips, "estimate_offset") as estimate:
+            entry = clips.prepare_entry(self.T(), "song-url")
+        estimate.assert_not_called()
+        self.assertEqual(entry.offset, 4.0)
 
 
 if __name__ == "__main__":

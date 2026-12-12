@@ -233,12 +233,13 @@ Press `i` for the settings screen. Every row is a switcher — `j`/`k` to move,
 | --- | --- |
 | Theme | Midnight, Nord, Gruvbox, Catppuccin |
 | See clip intro | Off, Only when the clip is on, Always |
+| Clip intro length | 5–45 s (default 10) |
 | Shuffle | Off / On |
 | Repeat | Off / All / One |
 | Volume | 0–100% |
 
 Changes apply immediately and are saved to `config.json` (`theme`,
-`clip_intro`, `shuffle`, `repeat`, `volume`).
+`clip_intro`, `clip_intro_seconds`, `shuffle`, `repeat`, `volume`).
 
 Themes recolour the whole interface — panels, borders, selection, accents and
 the Rich markup (status line, markers, progress bar) come from a single
@@ -246,20 +247,29 @@ palette, so nothing is left in the old colours.
 
 ### Clip intro
 
-Music videos usually open with a short lead-in before the music starts — that
-lead-in is exactly the sync offset. Press `i` and pick how it should play when
-a track starts:
+Music videos often open with something before the music: a lead-in, a cold
+open, or just the intro of the song. Press `i` and pick how it should play
+when a track starts:
 
-- **Off** — start as before (the clip jumps straight to the music).
-- **Only when the clip is on** — hold the song at 0:00, play the video's intro
-  from 0:00 with its own audio while the cover shows it, then mute the clip and
-  start the downloaded song in sync.
-- **Always** — same, even when the clip overlay is off (audio only).
+- **Off** — the clip jumps straight to the music.
+- **Only when the clip is on** — the intro plays only while the cover clip is
+  shown.
+- **Always** — the intro plays even with the clip off (its audio only).
 
-The song waits at 0:00 during the intro, so nothing is skipped; when the intro
-ends the clip is already at the offset and stays locked. Intros shorter than
-3 s (or tracks with no offset) are skipped. The choice is saved in
-`config.json` as `clip_intro` (`off` / `clip` / `on`).
+While the intro plays the song is held at 0:00 and the **clip plays from 0:00
+with its own audio** (and video, when the cover clip is on). When the intro
+ends the clip is muted and the downloaded song starts **from the point the
+clip reached** — so nothing is heard twice and the two stay in sync.
+
+How long is the intro? `Clip intro length` (default 10 s) sets it; if the
+video genuinely starts later than the song (a real lead-in, detected
+automatically from the audio), the lead-in wins so nothing of the video is
+skipped. The song then resumes at `clip length − lead-in`.
+
+The sync offset is detected automatically the first time a clip is used: the
+song's audio and the clip's audio are compared (loudness envelopes) and the
+shift that aligns them is stored in `clips.json`. That also means clips start
+already in sync, and you can still fine-tune by ear with `,` / `.`.
 
 The first time a track is opened the best search result is used automatically;
 `clips.json` remembers your choice. Searches prefer real music videos: uploads

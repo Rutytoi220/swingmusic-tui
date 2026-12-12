@@ -66,6 +66,9 @@ class AppConfig:
     # When to play the clip's intro (the video lead-in before the song starts):
     # "off", "clip" (only while the clip overlay is on) or "on" (always).
     clip_intro: str = "off"
+    # How many seconds of the clip to play (with its own audio) before handing
+    # over to the downloaded song. Longer videos' own lead-in wins if bigger.
+    clip_intro_seconds: int = 10
     subsonic: SubsonicConfig | None = None
     navidrome: NavidromeConfig | None = None
 

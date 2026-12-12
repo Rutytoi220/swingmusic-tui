@@ -6,10 +6,13 @@ and maps a track key (trackhash) to the chosen YouTube video plus a sync offset.
 
 from __future__ import annotations
 
+import array
 import json
+import math
 import re
 import shutil
 import subprocess
+import threading
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -45,6 +48,9 @@ class ClipEntry:
     # picked by the user. Entries saved by older versions lack it and get
     # verified once on first play.
     verified: bool = False
+    # True once the offset was auto-detected (or set by hand). Without this the
+    # offset is assumed unknown and estimated from the audio once.
+    synced: bool = False
 
 
 def available() -> bool:
@@ -89,20 +95,26 @@ def get(key: str) -> ClipEntry | None:
         offset=offset,
         video_id=str(raw.get("video_id") or ""),
         verified=bool(raw.get("verified") or False),
+        synced=bool(raw.get("synced") or False),
     )
 
 
+_CACHE_LOCK = threading.Lock()
+
+
 def put(key: str, entry: ClipEntry) -> None:
-    data = _read_cache()
-    data[key] = asdict(entry)
-    _write_cache(data)
+    with _CACHE_LOCK:
+        data = _read_cache()
+        data[key] = asdict(entry)
+        _write_cache(data)
 
 
 def remove(key: str) -> None:
     """Forget a cached clip choice (used when it turns out to be a static image)."""
-    data = _read_cache()
-    if data.pop(key, None) is not None:
-        _write_cache(data)
+    with _CACHE_LOCK:
+        data = _read_cache()
+        if data.pop(key, None) is not None:
+            _write_cache(data)
 
 
 def video_id_from_url(url: str) -> str:
@@ -383,3 +395,207 @@ def looks_static(stream: str, duration: float) -> bool | None:
         return None
     diff = sum(abs(x - y) for x, y in zip(a, b)) / len(a)
     return diff < 2.0
+
+
+def track_key(track) -> str:
+    """Cache key for a track (trackhash, with a readable fallback)."""
+    return track.trackhash or f"{track.artists} - {track.title}"
+
+
+# -- sync offset detection ------------------------------------------------
+
+ENV_RATE = 1000  # audio sample rate used for the envelope
+ENV_WINDOW = 100  # samples per energy value -> 10 values per second
+ENV_SCALE = ENV_RATE // ENV_WINDOW
+
+
+def resolve_audio(url: str) -> str:
+    """Resolve a watch URL to a direct audio-only stream URL (for ffmpeg)."""
+    if not shutil.which("yt-dlp"):
+        raise RuntimeError("yt-dlp is not installed")
+    cmd = _ytdlp() + ["--no-playlist", "-f", "ba/b", "-g", url]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("yt-dlp timed out") from exc
+    if proc.returncode != 0:
+        message = (proc.stderr or proc.stdout or "").strip().splitlines()
+        raise RuntimeError(message[-1] if message else "yt-dlp failed")
+    for line in (proc.stdout or "").splitlines():
+        line = line.strip()
+        if line.startswith("http://") or line.startswith("https://"):
+            return line
+    raise RuntimeError("yt-dlp returned no audio URL")
+
+
+def _envelope(stream: str, seconds: float, headers: str = "") -> list[float]:
+    """Loudness envelope of a stream: 10 values per second."""
+    cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error"]
+    if headers:
+        cmd += ["-headers", headers]
+    cmd += [
+        "-t",
+        f"{seconds:.1f}",
+        "-i",
+        stream,
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        str(ENV_RATE),
+        "-f",
+        "s16le",
+        "pipe:1",
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=60)
+    except Exception:
+        return []
+    data = proc.stdout or b""
+    usable = len(data) - len(data) % 2
+    samples = array.array("h")
+    samples.frombytes(data[:usable])
+    values: list[float] = []
+    for start in range(0, len(samples) - ENV_WINDOW + 1, ENV_WINDOW):
+        total = 0
+        for value in samples[start : start + ENV_WINDOW]:
+            total += value * value
+        values.append(math.sqrt(total / ENV_WINDOW))
+    return values
+
+
+def estimate_offset(
+    video_url: str,
+    song_url: str,
+    duration: float = 0.0,
+    song_headers: str = "",
+    max_lag: float = 90.0,
+    window: float = 40.0,
+) -> float | None:
+    """Estimate how far into the video the song starts (its lead-in).
+
+    Both audio streams are reduced to a loudness envelope; the offset is the
+    shift that best aligns them. Returns None when the match is unconvincing,
+    so the caller keeps whatever offset it had.
+    """
+    try:
+        video_stream = resolve_audio(video_url)
+    except Exception:
+        return None
+
+    song_seconds = min(window, duration) if duration and duration > 10 else window
+    song = _envelope(song_url, song_seconds, headers=song_headers)
+    if len(song) < 10 * 8:  # need at least ~8s of song
+        return None
+    video = _envelope(video_stream, song_seconds + max_lag)
+    if len(video) < len(song) + 10:
+        return None
+
+    count = len(song)
+    mean = sum(song) / count
+    centred = [value - mean for value in song]
+    norm = math.sqrt(sum(value * value for value in centred)) or 1.0
+    centred = [value / norm for value in centred]
+
+    best_lag = -1
+    best_score = -2.0
+    for lag in range(0, len(video) - count + 1):
+        window_values = video[lag : lag + count]
+        window_mean = sum(window_values) / count
+        numerator = 0.0
+        denominator = 0.0
+        for value, reference in zip(window_values, centred):
+            delta = value - window_mean
+            numerator += delta * reference
+            denominator += delta * delta
+        if denominator <= 1e-9:
+            continue
+        score = numerator / math.sqrt(denominator)
+        if score > best_score:
+            best_score = score
+            best_lag = lag
+
+    if best_lag < 0 or best_score < 0.45:
+        return None
+    return best_lag / ENV_SCALE
+
+
+def prepare_entry(
+    track, song_url: str = "", song_headers: str = ""
+) -> ClipEntry | None:
+    """Return a ready clip for a track: picked, verified and sync-aligned.
+
+    Searches YouTube when nothing is cached, rejects static album-cover
+    uploads, and estimates the sync offset (the video's lead-in) from the
+    audio when it is not known yet. Result is stored in the cache.
+    """
+    key = track_key(track)
+    title = track.title or ""
+    artists = track.artists or ""
+    duration = float(getattr(track, "duration", 0) or 0)
+
+    entry = get(key)
+    if entry is not None and entry.verified and entry.synced:
+        return entry
+
+    if entry is None:
+        results = rank(
+            search(f"{artists} {clean_title(title)}", limit=10), title, artists, duration
+        )
+        # If nothing looks like a real music video, widen the search once.
+        if results and score_result(results[0], title, artists, duration) < 1.0:
+            extra = search(
+                f"{artists} {clean_title(title)} official video", limit=10
+            )
+            seen = {r.video_id for r in results}
+            results = rank(
+                results + [r for r in extra if r.video_id not in seen],
+                title,
+                artists,
+                duration,
+            )
+        if not results:
+            return None
+
+        best = results[0]
+        verified = False
+        for candidate in results[:4]:
+            try:
+                stream = resolve_stream(candidate.url)
+            except Exception:
+                continue
+            if looks_static(stream, duration or float(candidate.duration or 0)):
+                continue
+            best = candidate
+            verified = True
+            break
+        entry = ClipEntry(
+            url=best.url,
+            title=best.title,
+            offset=0.0,
+            video_id=best.video_id,
+            verified=verified,
+        )
+        put(key, entry)
+
+    if not entry.verified:
+        try:
+            if looks_static(resolve_stream(entry.url), duration):
+                remove(key)  # static image: forget it
+                return None
+        except Exception:
+            pass
+        entry.verified = True
+        put(key, entry)
+
+    if not entry.synced:
+        if entry.offset < 1.0 and song_url:
+            estimate = estimate_offset(
+                entry.url, song_url, duration, song_headers=song_headers
+            )
+            if estimate is not None:
+                entry.offset = round(estimate, 1)
+        entry.synced = True
+        put(key, entry)
+
+    return entry

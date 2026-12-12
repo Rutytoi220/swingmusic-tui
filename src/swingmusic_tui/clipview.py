@@ -61,6 +61,20 @@ def frame_dims(px_w: int, px_h: int) -> tuple[int, int]:
     return px_w, px_h
 
 
+def intro_span(offset: float, seconds: float, min_lead_in: float = 3.0) -> tuple[float, float]:
+    """How long to play the clip at the start, and where the song then resumes.
+
+    Returns ``(clip_seconds, song_position)``. The clip always starts at 0:00
+    (with its own audio); the song then continues from the point the clip
+    reached, so nothing is played twice. A video that really starts later than
+    the song (a lead-in bigger than ``min_lead_in``) needs at least that much
+    time, otherwise the configured ``seconds`` are used.
+    """
+    lead_in = offset if offset >= min_lead_in else 0.0
+    length = max(lead_in, max(0.0, seconds))
+    return length, max(0.0, length - offset)
+
+
 def layout_grid(
     panel_cols: int,
     panel_rows: int,
@@ -246,7 +260,7 @@ class ClipIntroService:
     starts at 0:00 with the clip muted and locked to it.
     """
 
-    MIN_INTRO = 3.0  # don't bother for tiny lead-ins
+    MIN_INTRO = 3.0  # a detected lead-in shorter than this is not a lead-in
 
     def __init__(self, app) -> None:
         self.app = app
@@ -258,6 +272,9 @@ class ClipIntroService:
         self._key: str = ""
         self._armed: bool = False
         self._done: set[str] = set()
+        self._presynced: str = ""
+        self._handover: float = 0.0
+        self._arm_until: float = 0.0
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._audio: subprocess.Popen[bytes] | None = None
@@ -314,38 +331,91 @@ class ClipIntroService:
             self._key = ""
             self._armed = False
             return
-        key = track.trackhash or f"{track.artists} - {track.title}"
+        key = clips.track_key(track)
         if key != self._key:
             self._key = key
-            # Arm only for a track that is just starting from the beginning.
-            self._armed = (
-                key not in self._done
-                and self.player.position <= 1.5
-                and self.player.is_playing
-                and not self.player.is_paused
-            )
-        if not self._armed or self.active:
-            return
-        if not self._mode_allows():
+            self._presynced = ""
             self._armed = False
-            return
-        entry = clips.get(key)
-        if entry is None or entry.offset < self.MIN_INTRO:
-            self._armed = False
-            return
-        self._play_intro(key, entry)
+            self._arm_until = time.monotonic() + 2.5
+        # Arm for a track that is just starting from the beginning. Retried for
+        # a moment because the player may not have flipped is_playing yet.
+        if (
+            not self._armed
+            and not self.active
+            and time.monotonic() < self._arm_until
+            and key not in self._done
+            and self.player.position <= 1.5
+            and self.player.is_playing
+            and not self.player.is_paused
+        ):
+            self._armed = True
+        if self._armed and not self.active:
+            if not self._mode_allows():
+                self._armed = False
+            else:
+                self._play_intro(key, track)
+                return
+        # While a track plays, prepare the next one so its intro can start
+        # instantly (search, verification and offset detection are slow).
+        self._maybe_prefetch()
 
-    def _play_intro(self, key: str, entry: "clips.ClipEntry") -> None:
+    def _maybe_prefetch(self) -> None:
+        if self.active or not self.player.is_playing or self.player.is_paused:
+            return
+        if self.mode == "off" and not self.app.clip_renderer.on:
+            return  # nobody is going to show the clip: don't spend the network
+        if self.player.position < 20 or self._presynced == self._key:
+            return
+        upcoming = self._next_track()
+        if upcoming is None:
+            return
+        self._presynced = self._key
+        key = clips.track_key(upcoming)
+        entry = clips.get(key)
+        if entry is not None and entry.verified and entry.synced:
+            return
+        song_url, song_headers = self.app.clip_song_source(upcoming)
+        clips.prepare_entry(upcoming, song_url, song_headers)
+
+    def _next_track(self):
+        """The track that will play next (queue order, shuffle aware)."""
+        try:
+            display = self.player.queue_display()
+        except Exception:
+            return None
+        current = self.player.current_track
+        if current is None:
+            return None
+        cur_key = clips.track_key(current)
+        for pos, (_index, track) in enumerate(display):
+            if clips.track_key(track) == cur_key:
+                if pos + 1 < len(display):
+                    return display[pos + 1][1]
+                break
+        return None
+
+    def _play_intro(self, key: str, track) -> None:
         self._armed = False
         self._done.add(key)
+        # Hold the song at the start while we work out (or fetch) the clip.
         self.player.pause()
+        song_url, song_headers = self.app.clip_song_source(track)
+        entry = clips.prepare_entry(track, song_url, song_headers)
+        if entry is None:
+            self._resume(key, 0.0)
+            return
         try:
             stream = clips.resolve_stream(entry.url)
         except Exception:
-            self.player.play()
+            self._resume(key, 0.0)
             return
 
-        duration = float(entry.offset)
+        # Play the clip from 0:00 (with its own audio) for ``length`` seconds.
+        # A video that genuinely starts later than the song needs at least its
+        # own lead-in; otherwise the configured length is used. The song then
+        # picks up exactly where the clip left off.
+        target = float(getattr(self.app.cfg, "clip_intro_seconds", 10) or 10)
+        duration, self._handover = intro_span(float(entry.offset), target, self.MIN_INTRO)
         self.duration = duration
         self.started_at = time.monotonic()
         self.active = True
@@ -387,16 +457,22 @@ class ClipIntroService:
             self._stop.wait(0.05)
 
         self._kill_audio()
-        same_track = False
-        if self.player.current_track is not None:
-            cur = self.player.current_track
-            cur_key = cur.trackhash or f"{cur.artists} - {cur.title}"
-            same_track = cur_key == key
-        if same_track:  # don't yank a track the user already skipped to
-            self.player.set_position(0.0)
-            self.player.play()
+        self._resume(key, self._handover)
         self.active = False
         self._bump_renderer()
+
+    def _resume(self, key: str, position: float = 0.0) -> None:
+        """Start the held song (unless the user already skipped elsewhere)."""
+        self.active = False
+        if self.player.current_track is None:
+            return
+        if clips.track_key(self.player.current_track) != key:
+            return
+        if position > 0.1:
+            self.player.set_position(position)
+        else:
+            self.player.set_position(0.0)
+        self.player.play()
 
     def _bump_renderer(self) -> None:
         try:
@@ -589,87 +665,18 @@ class ClipCoverRenderer:
 
     @staticmethod
     def _key(track: Track) -> str:
-        return track.trackhash or f"{track.artists} - {track.title}"
+        return clips.track_key(track)
 
     def _lookup(self, track: Track) -> clips.ClipEntry | None:
-        key = self._key(track)
-        duration = float(getattr(track, "duration", 0) or 0)
-        entry = clips.get(key)
-        if entry is not None:
-            if entry.verified:
-                return entry
-            # Older caches (and pre-ranking choices) were never checked, and
-            # may point at a static album-cover upload: verify once.
-            try:
-                stream = clips.resolve_stream(entry.url)
-            except Exception:
-                stream = None
-            if stream is not None:
-                self._set_status(f"Checking clip: {entry.title[:48]}")
-            if stream is None or not clips.looks_static(stream, duration):
-                entry.verified = True
-                clips.put(key, entry)
-                if stream is not None:
-                    self._stream = stream
-                    self._stream_url = entry.url
-                    self._stream_at = time.monotonic()
-                return entry
-            clips.remove(key)  # static image: drop it and search again
-
-        title = track.title or ""
-        artists = track.artists or ""
-        results = clips.rank(
-            clips.search(f"{artists} {clips.clean_title(title)}", limit=10),
-            title,
-            artists,
-            duration,
-        )
-        # If nothing looks like a real music video, widen the search once.
-        if results and clips.score_result(results[0], title, artists, duration) < 1.0:
-            extra = clips.search(f"{artists} {clips.clean_title(title)} official video", limit=10)
-            seen = {r.video_id for r in results}
-            results = clips.rank(
-                results + [r for r in extra if r.video_id not in seen],
-                title,
-                artists,
-                duration,
-            )
-        if not results:
+        """Pick/verify/sync the clip for a track (cached after the first time)."""
+        cached = clips.get(clips.track_key(track))
+        if cached is not None and cached.verified and cached.synced:
+            return cached
+        song_url, song_headers = self.app.clip_song_source(track)
+        self._set_status("Preparing clip…")
+        entry = clips.prepare_entry(track, song_url, song_headers)
+        if self._stop.is_set():
             return None
-
-        # Prefer the first result that is not a static album-cover upload. The
-        # stream is resolved here anyway, so the check costs two quick frames.
-        best: clips.ClipResult | None = None
-        for candidate in results[:4]:
-            if self._stop.is_set():
-                return None
-            self._set_status(f"Checking clip: {candidate.title[:48]}")
-            try:
-                stream = clips.resolve_stream(candidate.url)
-            except Exception:
-                continue
-            span = duration or float(candidate.duration or 0)
-            if clips.looks_static(stream, span):
-                continue
-            best = candidate
-            self._stream = stream
-            self._stream_url = candidate.url
-            self._stream_at = time.monotonic()
-            self._aspect = clips.probe_aspect(stream)
-            break
-        if best is None:
-            best = results[0]
-
-        entry = clips.ClipEntry(
-            url=best.url,
-            title=best.title,
-            offset=0.0,
-            video_id=best.video_id,
-            # The motion check either passed, or every candidate was static —
-            # either way there is nothing better to try, so don't re-search.
-            verified=True,
-        )
-        clips.put(key, entry)
         return entry
 
     # -- frames ---------------------------------------------------------
@@ -1027,6 +1034,7 @@ class ClipCoverRenderer:
         self._offset = round(self._offset + delta, 1)
         if self._entry is not None:
             self._entry.offset = self._offset
+            self._entry.synced = True  # a manual offset beats auto-detection
             track = self.player.current_track or self._track
             if track is not None:
                 clips.put(self._key(track), self._entry)
@@ -1035,6 +1043,8 @@ class ClipCoverRenderer:
 
     def set_entry(self, entry: clips.ClipEntry) -> None:
         entry.verified = True  # a manual pick always wins over the auto search
+        if entry.offset >= 1.0:
+            entry.synced = True
         self._entry = entry
         self._offset = entry.offset
         self._stream = None

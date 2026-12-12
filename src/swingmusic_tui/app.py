@@ -371,6 +371,7 @@ class SettingsModal(ModalScreen[None]):
     ROWS = [
         ("theme", "Theme"),
         ("clip_intro", "See clip intro"),
+        ("clip_intro_seconds", "Clip intro length"),
         ("shuffle", "Shuffle"),
         ("repeat", "Repeat"),
         ("volume", "Volume"),
@@ -387,6 +388,8 @@ class SettingsModal(ModalScreen[None]):
             return list(THEME_NAMES)
         if key == "clip_intro":
             return [k for k, _ in CLIP_INTRO_MODES]
+        if key == "clip_intro_seconds":
+            return [str(v) for v in (5, 10, 15, 20, 30, 45)]
         if key == "shuffle":
             return [k for k, _ in TOGGLE_MODES]
         if key == "repeat":
@@ -410,6 +413,8 @@ class SettingsModal(ModalScreen[None]):
             shown = dict(REPEAT_MODES).get(value, value.title())
         elif key == "volume":
             shown = f"{value}%"
+        elif key == "clip_intro_seconds":
+            shown = f"{value} s"
         else:
             shown = value
         return f"‹ {shown} ›"
@@ -2440,6 +2445,20 @@ class SwingMusicApp(App):
     def action_show_help(self) -> None:
         self.push_screen(HelpModal())
 
+    def clip_song_source(self, track) -> tuple[str, str]:
+        """Direct audio URL + auth headers for clip sync analysis by ffmpeg."""
+        try:
+            url = self.api.stream_url(track)
+        except Exception:
+            return "", ""
+        try:
+            headers = "".join(
+                f"{key}: {value}\r\n" for key, value in self.api.auth_headers().items()
+            )
+        except Exception:
+            headers = ""
+        return url, headers
+
     def action_show_settings(self) -> None:
         self.push_screen(SettingsModal(self))
 
@@ -2456,6 +2475,8 @@ class SwingMusicApp(App):
             return self.player.repeat
         if key == "volume":
             return str(int(self.player.volume))
+        if key == "clip_intro_seconds":
+            return str(int(getattr(self.cfg, "clip_intro_seconds", 10)))
         return ""
 
     def apply_setting(self, key: str, value: str) -> None:
@@ -2489,6 +2510,9 @@ class SwingMusicApp(App):
                     break
                 self.player.cycle_repeat()
             self.cfg.repeat = self.player.repeat
+        elif key == "clip_intro_seconds":
+            self.cfg.clip_intro_seconds = int(value)
+            self._set_status(f"Clip intro length: [{C.accent}]{int(value)} s[/]")
         elif key == "volume":
             self.player.set_volume(int(value))
             self.cfg.volume = int(value)
