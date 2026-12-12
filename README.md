@@ -34,7 +34,7 @@ First time you open it, just put in your Swing Music URL, username, and password
 - `h` / `l` or `Enter` — go back / open or play (`Ctrl+o` / `Backspace` jump back)
 - `Ctrl+h` / `Ctrl+w w` (or `Tab`) — switch between sidebar and track list
 - `Ctrl+l` — toggle lyrics for the current track (synced lyrics follow playback)
-- `c` (or `Ctrl+Shift+C`) — show the track's YouTube clip, muted and synced
+- `c` (or `Ctrl+Shift+C`) — show the track's YouTube clip in place of the album cover, muted and synced
 - `1`–`6` — Home, Favorites, Albums, Artists, Playlists, Queue
 - `/` — search whatever tab you're in
 - `s` / `S` — sort / reverse sort
@@ -186,10 +186,16 @@ what the TUI shows:
 
 ## Clips (YouTube sync)
 
-Press `c` (or `Ctrl+Shift+C`, if your terminal forwards it) to open a clip
-overlay: the TUI searches YouTube for the playing track and streams the video
-into the terminal using kitty's graphics protocol. The clip is always silent —
-the Swing Music track keeps playing its own audio.
+Press `c` (or `Ctrl+Shift+C`, if your terminal forwards it) to replace the
+now-playing album cover with the track's YouTube clip: the TUI searches YouTube
+for the playing track and streams video frames into the cover panel using
+kitty's graphics protocol. The clip is always silent — the Swing Music track
+keeps playing its own audio. While the song is paused a single frame at the
+current position stays on screen. Press `c` again to bring the cover back.
+
+The cover panel lives in the Queue view, so toggling the clip jumps there.
+While the clip is on, other views hide it (rendering idles until you return).
+The video keeps its real shape (letterboxed inside the panel, never cropped).
 
 Sync uses an offset, because music videos often have an intro:
 
@@ -198,18 +204,18 @@ video_time = song_position + offset
 ```
 
 So if the song starts at 0:00 but the actual music starts at 0:10 in the video,
-set the offset to `+10s`. Press `[` / `]` to nudge it by 1 second, `{` / `}`
+set the offset to `+10s`. Press `,` / `.` to nudge it by 1 second, `{` / `}`
 by 10 seconds; the offset is saved per track in
-`~/.config/swingmusic-tui/clips.json`.
+`~/.config/swingmusic-tui/clips.json`. Seeks (`[` / `]`) and track skips are
+followed automatically — the clip resyncs itself.
 
-Keys inside the overlay:
+Keys while the clip is on:
 
-- `c` / `Esc` — close (playback continues)
-- `Space`, `n` / `p` — play/pause and skip, like in the main view
-- `[` / `]`, `{` / `}` — adjust the offset (saved automatically)
-- `s` — search again and pick from the YouTube results
+- `c` — hide the clip and restore the album cover
+- `,` / `.`, `{` / `}` — adjust the offset ±1s / ±10s (saved automatically)
+- `C` — search again and pick from the YouTube results
 - `u` — paste a specific YouTube URL
-- `r` — resync the clip with the song
+- `Space`, `n` / `p`, `[` / `]` — pause, skip and seek as usual
 
 The first time a track is opened the best search result is used automatically;
 `clips.json` remembers your choice. Clips need `yt-dlp` and `ffmpeg` installed,

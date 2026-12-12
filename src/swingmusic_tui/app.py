@@ -30,7 +30,7 @@ from .api import (
     Track,
     sort_tracks,
 )
-from .clipview import ClipModal
+from .clipview import CLIP_IMAGE_IDS, ClipCoverRenderer
 from .clips import available as clips_available
 from .config import AppConfig
 from .graphics import (
@@ -384,10 +384,9 @@ class HelpModal(ModalScreen[None]):
         "  z / r              Toggle Shuffle / Cycle Repeat (off → all → one)\n"
         "  L / q              Server Login / Quit\n\n"
         "[b]Clip overlay[/]\n"
-        "  c  (or Ctrl+Shift+C)  Show the YouTube video muted and synced\n"
-        "  [ / ]  { / }          Nudge clip offset by ±1s / ±10s (saved per track)\n"
-        "  s / u                 Pick another search result / paste a YouTube URL\n"
-        "  r                     Resync the clip with the song\n"
+        "  c  (or Ctrl+Shift+C)  Show the YouTube clip in the now-playing cover\n"
+        "  , / .  { / }          Nudge clip offset by ±1s / ±10s (saved per track)\n"
+        "  u / C                 Paste a YouTube URL / pick another search result\n"
     )
 
     def __init__(self) -> None:
@@ -925,6 +924,8 @@ class SwingMusicApp(App):
             on_change=self._on_player_change,
         )
         self.mpris = MPRISService(self.player)
+        # Renders the YouTube clip in place of the now-playing cover (toggled with "c").
+        self.clip_renderer = ClipCoverRenderer(self)
 
         # Subsonic/Navidrome bridge configuration (optional).
         self.subsonic_client: SubsonicClient | None = None
@@ -1092,6 +1093,10 @@ class SwingMusicApp(App):
         image_id = self._kitty_sent.get(key)
         if image_id is None:
             image_id = zlib.crc32(f"{ckey}:{cols}x{rows}".encode()) & 0xFFFFFF or 1
+            # Never collide with the clip renderer's image ids, or the cover
+            # would show (and later lose) the video's frames.
+            while image_id in CLIP_IMAGE_IDS:
+                image_id = (image_id + 1) & 0xFFFFFF or 1
             payload = kitty_image_payload(img_bytes, image_id, cols, rows)
             if not payload:
                 return None
@@ -1121,8 +1126,12 @@ class SwingMusicApp(App):
         title_w = self.query_one("#qnp-title", Static)
         artist_w = self.query_one("#qnp-artist", Static)
 
+        # Keep the clip renderer posted with the cover panel geometry; it owns
+        # the cover artwork while the clip is on.
+        self._push_clip_panel_state(True)
+
         if t is None:
-            if self._qnp_cover_key != "__none__":
+            if not self.clip_renderer.on and self._qnp_cover_key != "__none__":
                 self._qnp_cover_key = "__none__"
                 cover_w.update(Text("\n\n\n       ♪\n\n\n", style="bold #5c7cfa"))
             if self._qnp_labels != ("[dim]Nothing playing[/]", ""):
@@ -1145,6 +1154,9 @@ class SwingMusicApp(App):
             title_w.update(title_text)
             artist_w.update(artist)
 
+        if self.clip_renderer.on:
+            return  # the clip renderer owns the cover panel
+
         cover_size = self._qnp_cover_size()
         if cover_size != self._qnp_rendered_size:
             self._qnp_rendered_size = cover_size
@@ -1160,8 +1172,8 @@ class SwingMusicApp(App):
                 cover_w.update(Text("\n\n\n     Loading…\n\n\n", style="dim"))
                 self._fetch_qnp_cover(t, ckey)
 
-    def _cell_aspect(self) -> float:
-        """Terminal cell height/width ratio (kitty reports this via TIOCGWINSZ)."""
+    def _cell_px(self) -> tuple[float, float]:
+        """Terminal cell size in pixels (width, height) via TIOCGWINSZ."""
         try:
             import fcntl
             import struct
@@ -1170,10 +1182,15 @@ class SwingMusicApp(App):
             data = fcntl.ioctl(0, termios.TIOCGWINSZ, b"\0" * 8)
             rows, cols, xpix, ypix = struct.unpack("HHHH", data)
             if rows and cols and xpix and ypix:
-                return (ypix / rows) / (xpix / cols)
+                return (xpix / cols), (ypix / rows)
         except Exception:
             pass
-        return 2.0
+        return 8.0, 16.0
+
+    def _cell_aspect(self) -> float:
+        """Terminal cell height/width ratio (kitty reports this via TIOCGWINSZ)."""
+        cell_w, cell_h = self._cell_px()
+        return cell_h / cell_w if cell_w else 2.0
 
     def _qnp_metrics(self) -> tuple[int, int]:
         """Largest square cover that fits the now-playing panel."""
@@ -1196,7 +1213,21 @@ class SwingMusicApp(App):
     def _qnp_cover_size(self) -> tuple[int, int]:
         return self._qnp_metrics()
 
+    def _push_clip_panel_state(self, visible: bool) -> None:
+        """Tell the clip renderer the cover panel's geometry (and visibility)."""
+        cols, rows = self._qnp_cover_size()
+        cell_w, cell_h = self._cell_px()
+        self.clip_renderer.set_panel_state(
+            cols,
+            rows,
+            visible,
+            int(cols * cell_w),
+            int(rows * cell_h),
+        )
+
     def _show_qnp_cover(self, ckey: str, raw: bytes) -> None:
+        if self.clip_renderer.on:
+            return  # the clip owns the cover panel while it's on
         if self._qnp_cover_key != ckey:
             return
         art = self._cover_text(ckey, raw, *self._qnp_cover_size())
@@ -1376,6 +1407,7 @@ class SwingMusicApp(App):
             self._render_queue()
             return
         qnp.remove_class("visible")
+        self._push_clip_panel_state(False)
         if self._in_artist_view():
             ahash = self.subview_stack[-1][1]
             cached = self.artist_cache.get(ahash)
@@ -1791,6 +1823,34 @@ class SwingMusicApp(App):
             self.action_toggle_clip()
             return
 
+        # Clip controls while the clip is showing over the cover.
+        if len(self.screen_stack) == 1 and self.clip_renderer.on:
+            key = event.key
+            nudge: float | None = None
+            if key in (",", "comma"):
+                nudge = -1.0
+            elif key in (".", "full_stop"):
+                nudge = 1.0
+            elif key in ("{", "left_curly_bracket"):
+                nudge = -10.0
+            elif key in ("}", "right_curly_bracket"):
+                nudge = 10.0
+            if nudge is not None:
+                event.stop()
+                self._pending_key = ""
+                self.clip_renderer.nudge(nudge)
+                return
+            if key == "u":
+                event.stop()
+                self._pending_key = ""
+                self.clip_renderer.open_url_input()
+                return
+            if key == "C":
+                event.stop()
+                self._pending_key = ""
+                self.clip_renderer.open_source_picker()
+                return
+
         nav = self.query_one("#nav-list", ListView)
         table = self.query_one("#content-table", DataTable)
         now = time.monotonic()
@@ -2204,8 +2264,10 @@ class SwingMusicApp(App):
         self.push_screen(HelpModal())
 
     def action_toggle_clip(self) -> None:
-        if isinstance(self.screen, ClipModal):
-            self.screen.dismiss(None)
+        if self.clip_renderer.on:
+            self.clip_renderer.stop()
+            self._qnp_cover_key = ""  # force the cover to redraw on the next tick
+            self._set_status("Clip off — album cover restored")
             return
         if not self.kitty_images:
             self._set_status("Clip view needs kitty graphics — run sw-tui inside kitty")
@@ -2216,7 +2278,12 @@ class SwingMusicApp(App):
         if self.player.current_track is None:
             self._set_status("Nothing playing — start a track to see its clip")
             return
-        self.push_screen(ClipModal(self.player, self._terminal_write))
+        # The clip lives in the now-playing cover, which only exists in the
+        # Queue view — jump there so it is immediately visible.
+        if self.current_view != "queue" or self.subview_stack:
+            self._select_nav("queue")
+        self._push_clip_panel_state(True)
+        self.clip_renderer.start()
 
     def action_toggle_lyrics(self) -> None:
         if isinstance(self.screen, LyricsModal):
@@ -2229,6 +2296,7 @@ class SwingMusicApp(App):
         self.push_screen(LyricsModal(self.api, track, self.player))
 
     def action_quit_app(self) -> None:
+        self.clip_renderer.stop()
         self._push_navidrome_sync()
         self.player.shutdown()
         self.mpris.stop()
@@ -2240,6 +2308,7 @@ def run() -> None:
     try:
         app.run()
     finally:
+        app.clip_renderer.stop()
         app.player.shutdown()
         app.mpris.stop()
 

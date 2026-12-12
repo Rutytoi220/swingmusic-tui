@@ -176,6 +176,62 @@ def resolve_stream(url: str) -> str:
     raise RuntimeError("yt-dlp returned no stream URL")
 
 
+def probe_aspect(stream_url: str) -> float | None:
+    """Display aspect ratio (width / height) of a stream's first video track.
+
+    Returns ``None`` when ffprobe is missing or cannot read the stream; the
+    caller falls back to 16:9.
+    """
+    if not shutil.which("ffprobe"):
+        return None
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=width,height,sample_aspect_ratio:stream_side_data=rotation",
+        "-of",
+        "default=noprint_wrappers=1",
+        stream_url,
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=12)
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    width = height = 0
+    sar_num = sar_den = 0
+    for line in (proc.stdout or "").splitlines():
+        key, _, value = line.partition("=")
+        value = value.strip()
+        if key == "width":
+            try:
+                width = int(value)
+            except ValueError:
+                width = 0
+        elif key == "height":
+            try:
+                height = int(value)
+            except ValueError:
+                height = 0
+        elif key == "sample_aspect_ratio" and ":" in value:
+            try:
+                sar_num, sar_den = (int(x) for x in value.split(":", 1))
+            except ValueError:
+                sar_num = sar_den = 0
+    if width <= 0 or height <= 0:
+        return None
+    aspect = width / height
+    if sar_num > 0 and sar_den > 0:
+        aspect *= sar_num / sar_den
+    if not (0.4 <= aspect <= 4.0):
+        return None
+    return aspect
+
+
 def format_offset(seconds: float) -> str:
     sign = "+" if seconds >= 0 else "−"
     return f"{sign}{abs(seconds):.1f}s"

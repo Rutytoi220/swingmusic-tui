@@ -1,12 +1,14 @@
-"""In-terminal YouTube clip overlay, synced to the playing Swing Music track.
+"""In-terminal YouTube clip rendered over the now-playing cover.
 
 Frames are decoded by ffmpeg and drawn through the kitty graphics protocol
-(Unicode placeholders), so the video appears inside the TUI. The clip is always
-muted; the song's own audio keeps playing.
+(Unicode placeholders) straight into the ``#qnp-cover`` panel, so the clip
+replaces the album cover instead of opening a popup. The clip is always
+muted; the song's own audio keeps playing. While the song is paused a
+single frame at the current position stays on screen.
 
 Sync model:  video_time = song_position + offset
 where ``offset`` is the length of the intro in the YouTube video (saved per
-track and adjustable live with ``[`` / ``]`` and ``{`` / ``}``).
+track and adjustable live with ``,``/``.`` (±1s) and ``{``/``}`` (±10s)).
 """
 
 from __future__ import annotations
@@ -15,7 +17,6 @@ import io
 import subprocess
 import threading
 import time
-from typing import Callable
 
 from textual import events
 from textual.app import ComposeResult
@@ -29,10 +30,7 @@ from .api import Track
 from .graphics import kitty_delete_payload, kitty_placeholder, kitty_png_payload
 from .player import AudioPlayer
 
-FPS = 8
-FRAME_W = 512
-FRAME_H = 288
-FRAME_BYTES = FRAME_W * FRAME_H * 3
+FPS = 20
 
 # Two alternating image ids keep placeholder updates flicker-free.
 CLIP_IMAGE_IDS = (0xE0FF01, 0xE0FF02)
@@ -45,6 +43,56 @@ def _fmt_time(seconds: float | int) -> str:
     if h > 0:
         return f"{h}:{m:02d}:{sec:02d}"
     return f"{m:02d}:{sec:02d}"
+
+
+def frame_dims(px_w: int, px_h: int) -> tuple[int, int]:
+    """Clip frame size matching the cover's pixel box (aspect preserved).
+
+    The box is capped so huge terminals don't push oversized frames through
+    the kitty protocol; kitty scales the image up to the placeholder grid.
+    """
+    px_w = max(64, int(px_w))
+    px_h = max(64, int(px_h))
+    longest = max(px_w, px_h)
+    if longest > 640:
+        scale = 640 / longest
+        px_w = max(64, int(round(px_w * scale)))
+        px_h = max(64, int(round(px_h * scale)))
+    return px_w, px_h
+
+
+def layout_grid(
+    panel_cols: int,
+    panel_rows: int,
+    cell_w: float,
+    cell_h: float,
+    aspect: float,
+) -> tuple[int, int, int, int]:
+    """Fit a clip of ``aspect`` inside the cover panel.
+
+    Returns ``(grid_cols, grid_rows, frame_w, frame_h)``: the kitty placeholder
+    grid (centred in the panel by the widget) and the matching image pixel size,
+    so the video keeps its real shape instead of being cropped to the square.
+    """
+    panel_cols = max(6, panel_cols)
+    panel_rows = max(4, panel_rows)
+    cell_w = max(1.0, cell_w)
+    cell_h = max(1.0, cell_h)
+    aspect = min(4.0, max(0.5, aspect))
+
+    max_w = panel_cols * cell_w
+    max_h = panel_rows * cell_h
+    if max_w / max_h > aspect:
+        px_h = max_h
+        px_w = px_h * aspect
+    else:
+        px_w = max_w
+        px_h = px_w / aspect
+
+    grid_cols = max(6, min(panel_cols, int(px_w / cell_w)))
+    grid_rows = max(4, min(panel_rows, int(px_h / cell_h)))
+    frame_w, frame_h = frame_dims(int(round(grid_cols * cell_w)), int(round(grid_rows * cell_h)))
+    return grid_cols, grid_rows, frame_w, frame_h
 
 
 class ClipResultsModal(ModalScreen["clips.ClipResult | None"]):
@@ -187,179 +235,195 @@ class ClipUrlModal(ModalScreen["str | None"]):
         self.dismiss(value or None)
 
 
-class ClipModal(ModalScreen[None]):
-    """Full-screen clip overlay: muted YouTube video synced to the song."""
+class ClipCoverRenderer:
+    """Background thread drawing the track's clip into the ``#qnp-cover`` panel.
 
-    CSS = """
-    ClipModal {
-        align: center middle;
-        background: rgba(6, 7, 12, 0.94);
-    }
-    #clip-box {
-        width: 70;
-        height: 24;
-        padding: 0 1;
-        background: #0d0f16;
-        border: round #5c7cfa;
-    }
-    #clip-head {
-        width: 1fr;
-        height: 2;
-        color: #8c52ff;
-    }
-    #clip-canvas {
-        width: 64;
-        height: 18;
-        background: #000000;
-    }
-    #clip-foot {
-        width: 1fr;
-        height: 2;
-        color: #858ba3;
-    }
+    The app pushes the cover panel geometry (and visibility) with
+    :meth:`set_panel_state`; the renderer idles while the panel is hidden and
+    resumes when it comes back. Frames always follow ``song_position + offset``
+    and a still frame is shown whenever the song is paused.
     """
 
-    def __init__(self, player: AudioPlayer, write: Callable[[str], None]) -> None:
-        super().__init__()
-        self.player = player
-        self.write = write
+    def __init__(self, app) -> None:
+        self.app = app
+        self.player: AudioPlayer = app.player
 
-        self._track: Track | None = player.current_track
+        self._track: Track | None = None
         self._entry: clips.ClipEntry | None = None
         self._offset: float = 0.0
         self._stream: str | None = None
         self._stream_url: str = ""
         self._stream_at: float = 0.0
-        self._status: str = ""
-        self._cols: int = 64
-        self._rows: int = 18
-        self._frame_parity: int = 0
+        self._aspect: float | None = None
+        self._lag: float = 0.0  # measured ffmpeg startup latency, used for sync
+        self._lag_attempts: int = 0
 
+        # (cols, rows, visible, pixel_width, pixel_height) of the cover panel.
+        self._state: tuple[int, int, bool, int, int] | None = None
+        self._size: tuple[int, int] = (0, 0)
+        self._frame_px: tuple[int, int] = (0, 0)
+
+        self._running = False
         self._stop = threading.Event()
         self._restart = threading.Event()
-        self._paused_by_overlay = False
-        self._proc: subprocess.Popen[bytes] | None = None
-        self._proc_lock = threading.Lock()
         self._thread: threading.Thread | None = None
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._frame_parity = 0
         self._searching = False
+        self._status = ""
+        self._ui_thread_id: int | None = None
 
-    # -- layout ---------------------------------------------------------
+    # -- lifecycle ------------------------------------------------------
 
-    def compose(self) -> ComposeResult:
-        with Vertical(id="clip-box"):
-            yield Static("", id="clip-head")
-            yield Static("", id="clip-canvas")
-            yield Static("", id="clip-foot")
+    @property
+    def on(self) -> bool:
+        return self._running
 
-    def on_mount(self) -> None:
-        width = max(30, self.app.size.width - 10)
-        height = max(10, self.app.size.height - 8)
-        cols = min(width, 76)
-        rows = max(8, round(cols * 9 / 16 / 2))
-        if rows > height:
-            rows = height
-            cols = max(30, round(rows * 2 * 16 / 9))
-        self._cols, self._rows = cols, rows
+    @property
+    def offset(self) -> float:
+        return self._offset
 
-        self.query_one("#clip-box", Vertical).styles.width = cols + 4
-        self.query_one("#clip-box", Vertical).styles.height = rows + 6
-        self.query_one("#clip-canvas", Static).styles.width = cols
-        self.query_one("#clip-canvas", Static).styles.height = rows
-
-        if self._track is not None:
-            self._entry = clips.get(self._key(self._track))
-            if self._entry is not None:
-                self._offset = self._entry.offset
-
-        self._update_header()
-        self._update_footer()
-        self.set_interval(1.0, self._update_footer)
-
-        self._thread = threading.Thread(target=self._pump, name="swtui-clip", daemon=True)
+    def start(self) -> None:
+        if self._running:
+            return
+        self._running = True
+        self._ui_thread_id = threading.get_ident()
+        # Fresh events per run so a winding-down thread from a previous
+        # toggle can't be revived by clearing the current ones.
+        stop = self._stop = threading.Event()
+        restart = self._restart = threading.Event()
+        self._thread = threading.Thread(
+            target=self._pump, args=(stop, restart), name="swtui-clip", daemon=True
+        )
         self._thread.start()
+        self._set_status("Starting…")
 
-    @staticmethod
-    def _key(track: Track) -> str:
-        return track.trackhash or f"{track.artists} - {track.title}"
+    def stop(self) -> None:
+        if not self._running:
+            return
+        self._running = False
+        self._stop.set()
+        self._kill(self._proc)
+        self._proc = None
+        for image_id in CLIP_IMAGE_IDS:
+            try:
+                self.app._terminal_write(kitty_delete_payload(image_id))
+            except Exception:
+                pass
+        # Only join off the UI thread: the pump may be blocked waiting for the
+        # UI thread to run a posted update, so joining here would freeze it.
+        if self._thread is not None and threading.get_ident() != self._ui_thread_id:
+            self._thread.join(timeout=2.0)
+        self._thread = None
+        self._track = None
+        self._entry = None
+        self._stream = None
+        self._aspect = None
+        self._lag = 0.0
+        self._status = ""
+        self._size = (0, 0)
 
-    # -- UI updates -----------------------------------------------------
+    def set_panel_state(self, cols: int, rows: int, visible: bool, px_w: int, px_h: int) -> None:
+        """Called by the app (UI thread) with the cover panel geometry."""
+        self._state = (cols, rows, visible, px_w, px_h)
+
+    # -- thread marshalling ---------------------------------------------
 
     def _post(self, fn, *args) -> None:
+        if self._ui_thread_id is not None and threading.get_ident() == self._ui_thread_id:
+            try:
+                fn(*args)
+            except Exception:
+                pass
+            return
         try:
             self.app.call_from_thread(fn, *args)
         except Exception:
             pass
 
-    def _show_status(self, message: str) -> None:
-        if message != self._status:
-            self._status = message
-            self._update_header()
+    # -- status line ----------------------------------------------------
 
-    def _update_header(self) -> None:
-        if self._track is not None:
-            first = f"♫  [b]{self._track.title}[/]  [dim]— {self._track.artists}[/]"
-        else:
-            first = "[dim]Nothing playing[/]"
+    def _set_status(self, message: str) -> None:
+        """Record the pump's state message and refresh the status line."""
+        if message == self._status:
+            return
+        self._status = message
+        self._post(self._refresh_status)
 
-        parts: list[str] = []
+    def _refresh_status(self) -> None:
+        if not self._running:
+            return
+        parts = ["[#8c52ff]clip[/]"]
         if self._entry is not None:
-            source = self._entry.title or self._entry.url
-            parts.append(f"[dim]▶ {source}[/]")
-        parts.append(f"offset [#8c52ff]{clips.format_offset(self._offset)}[/]")
+            parts.append(self._entry.title or self._entry.url)
+        parts.append(f"offset {clips.format_offset(self._offset)}")
         if self._status:
             parts.append(f"[dim]{self._status}[/]")
+        parts.append("[dim], . ±1s · { } ±10s · u URL · C source · c off[/]")
         try:
-            self.query_one("#clip-head", Static).update(first + "\n" + "  •  ".join(parts))
+            self.app._set_status("  •  ".join(parts))
         except Exception:
             pass
 
-    def _update_footer(self) -> None:
-        pos = _fmt_time(self.player.position)
-        dur = _fmt_time(self.player.duration)
-        state = "⏸" if self.player.is_paused else "▶"
-        try:
-            self.query_one("#clip-foot", Static).update(
-                f"{state} {pos} / {dur}   offset {clips.format_offset(self._offset)}\n"
-                "[dim]space pause · n/p track · [ ] ±1s · { } ±10s · s source · u URL · r resync · c close[/]"
-            )
-        except Exception:
-            pass
+    # -- lookup ---------------------------------------------------------
+
+    @staticmethod
+    def _key(track: Track) -> str:
+        return track.trackhash or f"{track.artists} - {track.title}"
+
+    def _lookup(self, track: Track) -> clips.ClipEntry | None:
+        key = self._key(track)
+        entry = clips.get(key)
+        if entry is not None:
+            return entry
+        results = clips.search(f"{track.artists} {track.title}")
+        if not results:
+            return None
+        best = results[0]
+        entry = clips.ClipEntry(
+            url=best.url,
+            title=best.title,
+            offset=0.0,
+            video_id=best.video_id,
+        )
+        clips.put(key, entry)
+        return entry
 
     # -- frames ---------------------------------------------------------
 
     def _show_frame(self, png: bytes) -> None:
         if self._stop.is_set():
             return
-        try:
-            if self.app.screen is not self:
-                return
-        except Exception:
+        cols, rows = self._size
+        if cols <= 0 or rows <= 0:
             return
         self._frame_parity ^= 1
         image_id = CLIP_IMAGE_IDS[self._frame_parity]
-        payload = kitty_png_payload(png, image_id, self._cols, self._rows)
+        payload = kitty_png_payload(png, image_id, cols, rows)
         if payload:
-            self.write(payload)
+            self.app._terminal_write(payload)
         try:
-            self.query_one("#clip-canvas", Static).update(
-                kitty_placeholder(image_id, self._cols, self._rows)
+            self.app.query_one("#qnp-cover", Static).update(
+                kitty_placeholder(image_id, cols, rows)
             )
         except Exception:
             pass
 
     @staticmethod
-    def _encode(buf: bytes) -> bytes:
+    def _encode(buf: bytes, width: int, height: int) -> bytes:
         from PIL import Image
 
-        im = Image.frombytes("RGB", (FRAME_W, FRAME_H), buf)
+        im = Image.frombytes("RGB", (width, height), buf)
         out = io.BytesIO()
         im.save(out, "PNG", compress_level=1)
         return out.getvalue()
 
-    def _spawn(self, stream: str, start: float) -> subprocess.Popen[bytes]:
+    def _spawn(self, stream: str, start: float, width: int, height: int) -> subprocess.Popen[bytes]:
+        # Fit the whole video inside the frame box (letterboxed, never cropped)
+        # so the clip keeps its real aspect ratio instead of a square crop.
         scale = (
-            f"fps={FPS},scale={FRAME_W}:{FRAME_H}:force_original_aspect_ratio=decrease,"
-            f"pad={FRAME_W}:{FRAME_H}:(ow-iw)/2:(oh-ih)/2"
+            f"fps={FPS},scale={width}:{height}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1"
         )
         cmd = [
             "ffmpeg",
@@ -389,9 +453,8 @@ class ClipModal(ModalScreen[None]):
             stderr=subprocess.DEVNULL,
         )
 
-    def _terminate(self) -> None:
-        with self._proc_lock:
-            proc, self._proc = self._proc, None
+    @staticmethod
+    def _kill(proc: subprocess.Popen[bytes] | None) -> None:
         if proc is None:
             return
         try:
@@ -403,50 +466,21 @@ class ClipModal(ModalScreen[None]):
         except Exception:
             pass
 
-    # -- lookup ---------------------------------------------------------
-
-    def _lookup(self, track: Track) -> clips.ClipEntry | None:
-        key = self._key(track)
-        entry = clips.get(key)
-        if entry is not None:
-            return entry
-        results = clips.search(f"{track.artists} {track.title}")
-        if not results:
-            return None
-        best = results[0]
-        entry = clips.ClipEntry(
-            url=best.url,
-            title=best.title,
-            offset=0.0,
-            video_id=best.video_id,
-        )
-        clips.put(key, entry)
-        return entry
-
     # -- playback pump --------------------------------------------------
 
-    def _pump(self) -> None:
-        while not self._stop.is_set():
-            self._restart.clear()
-
-            if self._paused_by_overlay:
-                self._stop.wait(0.2)
-                continue
+    def _pump(self, stop: threading.Event, restart: threading.Event) -> None:
+        while not stop.is_set():
+            restart.clear()
 
             track = self.player.current_track
             if track is None:
-                self._post(self._show_status, "Nothing playing")
-                self._stop.wait(0.4)
+                self._set_status("Nothing playing")
+                stop.wait(0.4)
                 continue
 
             if not (self.player.is_playing or self.player.is_paused):
-                self._post(self._show_status, "Song stopped — press space to play")
-                self._stop.wait(0.3)
-                continue
-
-            if self.player.is_paused:
-                self._post(self._show_status, "Paused")
-                self._stop.wait(0.3)
+                self._set_status("Song stopped — press space to play")
+                stop.wait(0.3)
                 continue
 
             if self._track is None or track.trackhash != self._track.trackhash:
@@ -454,21 +488,25 @@ class ClipModal(ModalScreen[None]):
                 self._entry = None
                 self._offset = 0.0
                 self._stream = None
-                self._post(self._update_header)
+                self._aspect = None
+                self._lag = 0.0
+                self._lag_attempts = 0
+                self._post(self._refresh_status)
 
             if self._entry is None:
-                self._post(self._show_status, "Searching YouTube…")
+                self._set_status("Searching YouTube…")
                 entry = self._lookup(track)
-                if self._entry is None:
-                    self._entry = entry
-                if self._entry is None:
-                    self._post(self._show_status, "No clip found — s: search, u: paste a URL")
-                    self._stop.wait(2.0)
+                if stop.is_set():
+                    return
+                if entry is None:
+                    self._set_status("No clip found — C: pick source, u: paste URL")
+                    stop.wait(10.0)
                     continue
-                self._offset = self._entry.offset
-                self._post(self._update_header)
+                self._entry = entry
+                self._offset = entry.offset
+                self._post(self._refresh_status)
 
-            self._post(self._show_status, "Buffering…")
+            self._set_status("Buffering…")
             if (
                 self._stream is None
                 or self._stream_url != self._entry.url
@@ -478,43 +516,108 @@ class ClipModal(ModalScreen[None]):
                     self._stream = clips.resolve_stream(self._entry.url)
                     self._stream_url = self._entry.url
                     self._stream_at = time.monotonic()
+                    self._aspect = clips.probe_aspect(self._stream)
                 except Exception as exc:
                     self._stream = None
-                    self._post(self._show_status, f"Clip unavailable: {exc}")
-                    self._stop.wait(4.0)
+                    self._set_status(f"Clip unavailable: {exc}")
+                    stop.wait(4.0)
                     continue
             stream = self._stream
 
-            if self._restart.is_set() or self._stop.is_set():
+            state = self._state
+            if state is None or not state[2]:
+                # Cover panel hidden (another view) — idle until it returns.
+                stop.wait(0.5)
+                continue
+            panel_cols, panel_rows, _visible, px_w, px_h = state
+            if panel_cols <= 0 or panel_rows <= 0 or px_w <= 0 or px_h <= 0:
+                stop.wait(0.4)
+                continue
+            cell_w = px_w / panel_cols
+            cell_h = px_h / panel_rows
+            grid_cols, grid_rows, frame_w, frame_h = layout_grid(
+                panel_cols,
+                panel_rows,
+                cell_w,
+                cell_h,
+                self._aspect or 16 / 9,
+            )
+            self._size = (grid_cols, grid_rows)
+            self._frame_px = (frame_w, frame_h)
+
+            if restart.is_set() or stop.is_set():
                 continue
 
             start = max(0.0, self.player.position + self._offset)
+            stream_start = max(0.0, start + self._lag)
+            # Video time of the first decoded frame (what -ss seeks to).
+            video_start = start if self.player.is_paused else stream_start
             try:
-                proc = self._spawn(stream, start)
+                spawned_at = time.monotonic()
+                proc = self._spawn(stream, video_start, frame_w, frame_h)
             except Exception as exc:
-                self._post(self._show_status, f"ffmpeg failed: {exc}")
-                self._stop.wait(2.0)
+                self._set_status(f"ffmpeg failed: {exc}")
+                stop.wait(2.0)
                 continue
-            with self._proc_lock:
-                self._proc = proc
+            self._proc = proc
+            if stop.is_set():
+                self._kill(proc)
+                self._proc = None
+                return
 
-            self._post(self._show_status, "Playing")
-            frame_idx = 0
-            started = time.monotonic()
             try:
                 assert proc.stdout is not None
-                while not self._stop.is_set():
-                    if self._paused_by_overlay or self._restart.is_set():
+                if self.player.is_paused:
+                    # Paused: decode one frame at the song position and hold it.
+                    buf = proc.stdout.read(frame_w * frame_h * 3)
+                    if buf and len(buf) == frame_w * frame_h * 3:
+                        try:
+                            png = self._encode(buf, frame_w, frame_h)
+                        except Exception:
+                            png = None
+                        if png is not None:
+                            self._post(self._show_frame, png)
+                    self._set_status("Paused")
+                    last_check = time.monotonic()
+                    while not stop.is_set():
+                        if restart.is_set():
+                            break
+                        if not self.player.is_paused:
+                            break
+                        if self.player.current_track is not self._track:
+                            break
+                        if abs(self.player.position - start) > 1.0:
+                            break  # seeked while paused: redraw at the new spot
+                        if time.monotonic() - last_check > 1.0:
+                            last_check = time.monotonic()
+                            st = self._state
+                            if st is None or not st[2] or (st[0], st[1]) != (panel_cols, panel_rows):
+                                break
+                        stop.wait(0.2)
+                    continue
+
+                self._set_status("Playing")
+                frame_idx = 0
+                frame_bytes = frame_w * frame_h * 3
+                started = time.monotonic()
+                first_frame = True
+                respawning = False
+                while not stop.is_set():
+                    if restart.is_set():
                         break
                     if not (self.player.is_playing and not self.player.is_paused):
                         break
                     if self.player.current_track is not self._track:
                         break
+                    if frame_idx % 16 == 0:
+                        st = self._state
+                        if st is None or not st[2] or (st[0], st[1]) != (panel_cols, panel_rows):
+                            break
 
                     # Periodically correct drift against the song clock (seeks,
                     # pauses and small clock differences).
                     if frame_idx % 8 == 0:
-                        expected = start + frame_idx / FPS
+                        expected = video_start + frame_idx / FPS
                         target = self.player.position + self._offset
                         if abs(expected - target) > 2.5:
                             break
@@ -526,169 +629,115 @@ class ClipModal(ModalScreen[None]):
                         time.sleep(min(wait, 0.05))
                         continue
 
-                    buf = proc.stdout.read(FRAME_BYTES)
-                    if not buf or len(buf) < FRAME_BYTES:
+                    buf = proc.stdout.read(frame_bytes)
+                    if not buf or len(buf) < frame_bytes:
                         break
+                    if first_frame:
+                        # ffmpeg needs a moment to open the stream and seek;
+                        # measure it so the next spawn starts ahead by that much
+                        # and the clip stays aligned with the song. Cap the
+                        # retries so jittery startup times can't loop forever.
+                        first_frame = False
+                        lag = time.monotonic() - spawned_at
+                        applied = self._lag
+                        self._lag = lag
+                        if abs(lag - applied) > 0.7 and self._lag_attempts < 2:
+                            self._lag_attempts += 1
+                            respawning = True
+                            break
+                        # Anchor the pacing clock at the first displayed frame so
+                        # startup time doesn't make the first frames burst early.
+                        started = time.monotonic()
                     try:
-                        png = self._encode(buf)
+                        png = self._encode(buf, frame_w, frame_h)
                     except Exception:
                         frame_idx += 1
                         continue
                     self._post(self._show_frame, png)
                     frame_idx += 1
+
+                if frame_idx == 0 and not respawning and not stop.is_set():
+                    self._set_status("Clip ended")
+                    stop.wait(2.0)
             finally:
-                self._terminate()
+                self._kill(proc)
+                if self._proc is proc:
+                    self._proc = None
 
-            if frame_idx == 0:
-                self._post(self._show_status, "Clip ended")
-                self._stop.wait(2.0)
-            elif self.player.current_track is self._track and self.player.is_playing:
-                self._stop.wait(0.2)
+    # -- interactions (UI thread) ---------------------------------------
 
-    # -- interactions ---------------------------------------------------
-
-    def action_close(self) -> None:
-        self.dismiss(None)
-
-    def on_screen_suspend(self, event: events.ScreenSuspend) -> None:
-        self._paused_by_overlay = True
-
-    def on_screen_resume(self, event: events.ScreenResume) -> None:
-        self._paused_by_overlay = False
-        self._restart.set()
-
-    def on_unmount(self) -> None:
-        self._stop.set()
-        self._terminate()
-        for image_id in CLIP_IMAGE_IDS:
-            try:
-                self.write(kitty_delete_payload(image_id))
-            except Exception:
-                pass
-        if self._thread is not None:
-            self._thread.join(timeout=1.0)
-
-    def on_key(self, event: events.Key) -> None:
-        key = event.key
-        if key in ("c", "escape", "q"):
-            event.stop()
-            self.action_close()
-            return
-        if key == "space":
-            event.stop()
-            self.player.toggle_pause()
-            return
-        if key == "n":
-            event.stop()
-            self.player.next_track()
-            return
-        if key == "p":
-            event.stop()
-            self.player.prev_track()
-            return
-        if key in ("left_square_bracket", "["):
-            event.stop()
-            self._nudge(-1.0)
-            return
-        if key in ("right_square_bracket", "]"):
-            event.stop()
-            self._nudge(1.0)
-            return
-        if key in ("left_curly_bracket", "{"):
-            event.stop()
-            self._nudge(-10.0)
-            return
-        if key in ("right_curly_bracket", "}"):
-            event.stop()
-            self._nudge(10.0)
-            return
-        if key == "s":
-            event.stop()
-            self._start_search_picker()
-            return
-        if key == "u":
-            event.stop()
-            self._open_url_input()
-            return
-        if key == "r":
-            event.stop()
-            self._update_header()
-            self._update_footer()
-            self._restart.set()
-            self._show_status("Resynced")
-            return
-
-    def _nudge(self, delta: float) -> None:
+    def nudge(self, delta: float) -> None:
         self._offset = round(self._offset + delta, 1)
         if self._entry is not None:
             self._entry.offset = self._offset
             track = self.player.current_track or self._track
             if track is not None:
                 clips.put(self._key(track), self._entry)
-        self._update_header()
-        self._update_footer()
+        self._refresh_status()
         self._restart.set()
 
-    def _start_search_picker(self) -> None:
+    def set_entry(self, entry: clips.ClipEntry) -> None:
+        self._entry = entry
+        self._offset = entry.offset
+        self._stream = None
+        self._aspect = None
+        track = self.player.current_track or self._track
+        if track is not None:
+            clips.put(self._key(track), entry)
+        self._refresh_status()
+        self._restart.set()
+
+    def open_source_picker(self) -> None:
         if self._searching:
             return
-        self._searching = True
-        self._show_status("Searching YouTube…")
-        threading.Thread(target=self._search_then_pick, name="swtui-clip-search", daemon=True).start()
-
-    def _search_then_pick(self) -> None:
         track = self.player.current_track or self._track
         if track is None:
-            self._searching = False
             return
+        self._searching = True
+        self._set_status("Searching YouTube…")
         query = f"{track.artists} {track.title}"
+        threading.Thread(
+            target=self._search_then_pick, args=(query,), name="swtui-clip-search", daemon=True
+        ).start()
+
+    def _search_then_pick(self, query: str) -> None:
         results = clips.search(query)
         self._post(self._open_results, results, query)
 
     def _open_results(self, results: list["clips.ClipResult"], query: str) -> None:
         self._searching = False
+        if not self._running:
+            return
         if not results:
-            self._show_status("No YouTube results")
+            self._set_status("No YouTube results")
             return
         self.app.push_screen(ClipResultsModal(results, query), self._on_result_picked)
 
     def _on_result_picked(self, result: "clips.ClipResult | None") -> None:
         if result is None:
             return
-        self._stream = None
-        track = self.player.current_track or self._track
-        entry = clips.ClipEntry(
-            url=result.url,
-            title=result.title,
-            offset=self._offset,
-            video_id=result.video_id,
+        self.set_entry(
+            clips.ClipEntry(
+                url=result.url,
+                title=result.title,
+                offset=self._offset,
+                video_id=result.video_id,
+            )
         )
-        self._entry = entry
-        if track is not None:
-            clips.put(self._key(track), entry)
-        self._update_header()
-        self._show_status("Source changed")
-        self._restart.set()
 
-    def _open_url_input(self) -> None:
+    def open_url_input(self) -> None:
         current = self._entry.url if self._entry is not None else ""
         self.app.push_screen(ClipUrlModal(current), self._on_url_entered)
 
     def _on_url_entered(self, url: str | None) -> None:
         if not url:
             return
-        self._stream = None
-        track = self.player.current_track or self._track
         video_id = clips.video_id_from_url(url)
-        entry = clips.ClipEntry(
-            url=url,
-            title=f"YouTube {video_id}" if video_id else url,
-            offset=self._offset,
-            video_id=video_id,
+        self.set_entry(
+            clips.ClipEntry(
+                url=url,
+                title=f"YouTube {video_id}" if video_id else url,
+                offset=self._offset,
+                video_id=video_id,
+            )
         )
-        self._entry = entry
-        if track is not None:
-            clips.put(self._key(track), entry)
-        self._update_header()
-        self._show_status("Custom URL")
-        self._restart.set()

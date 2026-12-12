@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest import mock
 
 from swingmusic_tui import clips
+from swingmusic_tui.clipview import frame_dims, layout_grid
 
 
 class ClipCacheTests(unittest.TestCase):
@@ -119,6 +120,44 @@ class ResolveTests(unittest.TestCase):
         with mock.patch.object(clips.subprocess, "run", return_value=fake):
             with self.assertRaises(RuntimeError):
                 clips.resolve_stream("https://youtu.be/dQw4w9WgXcQ")
+
+
+class FrameDimsTests(unittest.TestCase):
+    def test_square_box_stays_square(self) -> None:
+        self.assertEqual(frame_dims(480, 480), (480, 480))
+
+    def test_aspect_preserved_when_capped(self) -> None:
+        w, h = frame_dims(2000, 500)
+        self.assertEqual(max(w, h), 640)
+        self.assertAlmostEqual(w / h, 4.0, delta=0.05)
+
+    def test_never_smaller_than_minimum(self) -> None:
+        w, h = frame_dims(10, 4)
+        self.assertGreaterEqual(w, 64)
+        self.assertGreaterEqual(h, 64)
+
+
+class LayoutGridTests(unittest.TestCase):
+    def test_wide_video_in_square_panel(self) -> None:
+        # Panel 60x30 cells of 8x16 px is a 480x480 pixel square.
+        cols, rows, fw, fh = layout_grid(60, 30, 8.0, 16.0, 16 / 9)
+        self.assertLess(rows, 30)  # letterboxed, not square-cropped
+        self.assertGreater(cols, rows)
+        self.assertAlmostEqual(fw / fh, (cols * 8) / (rows * 16), delta=0.2)
+        self.assertLessEqual(cols, 60)
+        self.assertLessEqual(rows, 30)
+
+    def test_returns_usable_grid_on_tiny_panel(self) -> None:
+        cols, rows, fw, fh = layout_grid(2, 1, 8.0, 16.0, 16 / 9)
+        self.assertGreaterEqual(cols, 1)
+        self.assertGreaterEqual(rows, 1)
+        self.assertGreaterEqual(fw, 64)
+        self.assertGreaterEqual(fh, 64)
+
+    def test_tall_video_fits_height(self) -> None:
+        cols, rows, _fw, _fh = layout_grid(60, 30, 8.0, 16.0, 0.5)
+        self.assertLessEqual(rows, 30)
+        self.assertLess(cols, 60)
 
 
 if __name__ == "__main__":
