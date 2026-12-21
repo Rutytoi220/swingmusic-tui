@@ -123,9 +123,9 @@ class SubsonicClient:
         params = self._auth_params(extra)
         try:
             if self._client is not None:
-                resp = self._client.get(self._endpoint_url(endpoint), params=params, timeout=10.0)
+                resp = self._client.get(self._endpoint_url(endpoint), params=params, timeout=3.0)
             else:
-                resp = httpx.get(self._endpoint_url(endpoint), params=params, timeout=10.0)
+                resp = httpx.get(self._endpoint_url(endpoint), params=params, timeout=3.0)
         except httpx.HTTPError as exc:
             raise SubsonicError(f"Subsonic request failed: {exc}") from exc
         try:

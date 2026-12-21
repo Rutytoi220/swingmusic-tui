@@ -17,7 +17,7 @@ from typing import Callable
 
 import httpx
 
-from .api import SwingMusicAPI, Track
+from .api import SwingMusicAPI, Track, resolve_local_path
 from .config import load_session, save_session
 
 
@@ -123,9 +123,11 @@ class AudioPlayer:
         shuffle: bool = False,
         repeat: str = "off",
         quality: str = "original",
+        local_music_dir: str = "~/Music",
         on_change: Callable[[], None] | None = None,
     ) -> None:
         self.api = api
+        self.local_music_dir = local_music_dir
         self.volume = max(0, min(100, volume))
         self.shuffle = shuffle
         self.repeat = repeat  # off | all | one
@@ -342,7 +344,8 @@ class AudioPlayer:
         self._playback_gen += 1
         self._pending_seek = 0.0
 
-        stream_url = self._proxy.register(track)
+        local_path = resolve_local_path(track.filepath, self.local_music_dir)
+        stream_url = str(local_path) if local_path is not None else self._proxy.register(track)
         tmp_dir = tempfile.gettempdir()
         self._sock_path = os.path.join(tmp_dir, f"swingmusic-tui-{os.getpid()}-{self._playback_gen}.sock")
 

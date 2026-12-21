@@ -43,8 +43,8 @@ First time you open it, just put in your Swing Music URL, username, and password
 - `[` / `]` — seek -10s / +10s
 - `-` / `+` — volume
 - `z` / `r` — shuffle / repeat (with shuffle on, the Queue tab shows the upcoming shuffled playback order)
-- `a` / `f` — add to queue / favorite
-- `A` / `R` — go to album / go to artist
+- `a` / `A` / `f` — add to queue / add to playlist / favorite
+- `b` / `R` — go to album / go to artist
 - `v` — switch artist tabs (Songs / Albums / Singles)
 - `P` — push the queue to the configured Navidrome (Subsonic bridge)
 - `Ctrl+p` — pull the queue from Navidrome (replaces the local queue)

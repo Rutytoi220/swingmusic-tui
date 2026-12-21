@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
 CONFIG_DIR = Path.home() / ".config" / "swingmusic-tui"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 SESSION_FILE = CONFIG_DIR / "session.json"
+CACHE_FILE = CONFIG_DIR / "library_cache.json"
 
 
 @dataclass
@@ -51,9 +52,25 @@ def _coerce_section(name: str, value: Any) -> Any:
     return value
 
 
+def parse_server_urls(raw: str) -> list[str]:
+    """Parse one or more comma/whitespace-separated server URLs."""
+    urls: list[str] = []
+    for part in raw.replace(",", " ").split():
+        u = part.strip().rstrip("/")
+        if not u:
+            continue
+        if not u.startswith(("http://", "https://")):
+            u = "http://" + u
+        if u not in urls:
+            urls.append(u)
+    return urls
+
+
 @dataclass
 class AppConfig:
     server_url: str = ""
+    server_urls: list[str] = field(default_factory=list)
+    local_music_dir: str = "~/Music"
     username: str = ""
     access_token: str = ""
     refresh_token: str = ""
@@ -65,6 +82,18 @@ class AppConfig:
     theme: str = "midnight"  # midnight, nord, gruvbox, catppuccin
     subsonic: SubsonicConfig | None = None
     navidrome: NavidromeConfig | None = None
+
+    def effective_server_urls(self) -> list[str]:
+        urls: list[str] = []
+        for u in list(self.server_urls) + ([self.server_url] if self.server_url else []):
+            norm = str(u).strip().rstrip("/")
+            if not norm:
+                continue
+            if not norm.startswith(("http://", "https://")):
+                norm = "http://" + norm
+            if norm not in urls:
+                urls.append(norm)
+        return urls
 
     @classmethod
     def load(cls) -> "AppConfig":
@@ -118,3 +147,30 @@ def load_session() -> dict[str, Any] | None:
     except Exception:
         pass
     return None
+
+
+def load_library_cache() -> dict[str, Any]:
+    try:
+        if CACHE_FILE.exists():
+            data = json.loads(CACHE_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def save_library_cache(section: str, value: Any, key: str | None = None) -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    data = load_library_cache()
+    if key is not None:
+        bucket = data.get(section)
+        if not isinstance(bucket, dict):
+            bucket = {}
+        bucket[key] = value
+        data[section] = bucket
+    else:
+        data[section] = value
+    tmp = CACHE_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data) + "\n", encoding="utf-8")
+    os.replace(tmp, CACHE_FILE)

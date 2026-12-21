@@ -7,6 +7,7 @@ import io
 import os
 import time
 import zlib
+from dataclasses import asdict
 from typing import Any
 
 from rich.text import Text
@@ -27,13 +28,19 @@ from .api import (
     Folder,
     Playlist,
     SwingMusicAPI,
+    TopSearchResult,
     Track,
+    extract_local_cover_bytes,
+    group_local_albums,
+    local_album_tracks,
+    resolve_local_path,
+    scan_local_tracks,
     sort_tracks,
 )
 from .clipview import CLIP_IMAGE_IDS, ClipCoverRenderer
 from .clips import available as clips_available
 from .theme import C, PALETTES, THEME_NAMES, css_variables as theme_css_variables, label as theme_label, set_theme
-from .config import AppConfig
+from .config import AppConfig, load_library_cache, parse_server_urls, save_library_cache
 from .graphics import (
     KITTY_PLACEHOLDER_CELL,
     kitty_delete_payload,
@@ -172,8 +179,8 @@ class LoginModal(ModalScreen[tuple[str, str, str] | None]):
     def compose(self) -> ComposeResult:
         with Vertical(id="login-box"):
             yield Static("♫  Connect to Swing Music", id="login-title")
-            yield Label("Server URL (e.g. http://100.100.33.5:1970)", classes="login-label")
-            yield Input(value=self._server_url, placeholder="http://192.168.1.5:1970", id="server-input")
+            yield Label("Server URL(s) — comma-separated for failover", classes="login-label")
+            yield Input(value=self._server_url, placeholder="http://192.168.2.5:4534, http://100.100.33.5:4534", id="server-input")
             yield Label("Username", classes="login-label")
             yield Input(value=self._username, placeholder="admin", id="user-input")
             yield Label("Password", classes="login-label")
@@ -192,15 +199,14 @@ class LoginModal(ModalScreen[tuple[str, str, str] | None]):
             self.query_one("#pass-input", Input).focus()
 
     def _submit(self) -> None:
-        url = self.query_one("#server-input", Input).value.strip().rstrip("/")
+        raw_url = self.query_one("#server-input", Input).value.strip()
         user = self.query_one("#user-input", Input).value.strip()
         pw = self.query_one("#pass-input", Input).value
-        if not url:
-            self.query_one("#login-error", Static).update("Please enter a server URL.")
+        urls = parse_server_urls(raw_url)
+        if not urls:
+            self.query_one("#login-error", Static).update("Please enter at least one server URL.")
             return
-        if not url.startswith(("http://", "https://")):
-            url = "http://" + url
-        self.dismiss((url, user, pw))
+        self.dismiss((", ".join(urls), user, pw))
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "btn-connect":
@@ -281,6 +287,143 @@ class SortModal(ModalScreen[str | None]):
 
     def on_key(self, event: events.Key) -> None:
         lv = self.query_one("#sort-list", ListView)
+        now = time.monotonic()
+        if event.key == "g":
+            event.stop()
+            if now - self._pending_g_time <= 0.7:
+                self._pending_g_time = 0.0
+                if len(lv.children) > 0:
+                    lv.index = 0
+            else:
+                self._pending_g_time = now
+            return
+        self._pending_g_time = 0.0
+
+        if event.key in ("escape", "q", "h"):
+            event.stop()
+            self.dismiss(None)
+        elif event.key == "j":
+            event.stop()
+            lv.action_cursor_down()
+        elif event.key == "k":
+            event.stop()
+            lv.action_cursor_up()
+        elif event.key == "G":
+            event.stop()
+            if len(lv.children) > 0:
+                lv.index = len(lv.children) - 1
+        elif event.key in ("D", "ctrl+d"):
+            event.stop()
+            if len(lv.children) > 0:
+                cur = lv.index or 0
+                lv.index = min(len(lv.children) - 1, cur + max(1, len(lv.children) // 2))
+        elif event.key in ("U", "ctrl+u"):
+            event.stop()
+            if len(lv.children) > 0:
+                cur = lv.index or 0
+                lv.index = max(0, cur - max(1, len(lv.children) // 2))
+        elif event.key == "l":
+            event.stop()
+            lv.action_select_cursor()
+
+
+class PlaylistPickerModal(ModalScreen[tuple[str, str] | None]):
+    """HJKL-navigable modal to add a track to an existing or new playlist."""
+
+    CSS = """
+    PlaylistPickerModal {
+        align: center middle;
+        background: rgba(8, 9, 14, 0.75);
+    }
+    #pl-box {
+        width: 50;
+        max-width: 92%;
+        height: auto;
+        padding: 1 2;
+        background: $sw-panel;
+        border: round $sw-accent;
+    }
+    #pl-title {
+        text-style: bold;
+        color: $sw-fg;
+        margin-bottom: 1;
+    }
+    #pl-list {
+        height: auto;
+        max-height: 14;
+        background: $sw-panel;
+    }
+    #pl-new-input {
+        display: none;
+        margin-top: 1;
+        background: $sw-panel;
+        border: tall $sw-accent;
+    }
+    #pl-new-input.visible {
+        display: block;
+    }
+    #pl-hint {
+        color: $sw-muted;
+        margin-top: 1;
+    }
+    """
+
+    def __init__(self, track_title: str, playlists: list[Playlist]) -> None:
+        super().__init__()
+        self._track_title = track_title
+        self._playlists = playlists
+        self._pending_g_time: float = 0.0
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="pl-box"):
+            title = self._track_title if len(self._track_title) <= 36 else self._track_title[:35] + "…"
+            yield Static(f"＋  Add to Playlist — {title}", id="pl-title")
+            items = [ListItem(Label("＋  New playlist…"), id="pl-new")]
+            for pl in self._playlists:
+                items.append(ListItem(Label(f"≡  {pl.name}  ({pl.count})"), id=f"pl-{pl.id}"))
+            yield ListView(*items, id="pl-list")
+            yield Input(placeholder="New playlist name… (Enter to create, Esc to cancel)", id="pl-new-input")
+            yield Static("j/k: Move   Enter/l: Add   Esc/q: Close", id="pl-hint")
+
+    def on_mount(self) -> None:
+        lv = self.query_one("#pl-list", ListView)
+        lv.focus()
+        if self._playlists:
+            lv.index = 1
+
+    def on_list_view_selected(self, event: ListView.Selected) -> None:
+        if not event.item.id:
+            return
+        if event.item.id == "pl-new":
+            inp = self.query_one("#pl-new-input", Input)
+            inp.add_class("visible")
+            inp.focus()
+            return
+        if event.item.id.startswith("pl-"):
+            pid = event.item.id[3:]
+            name = next((p.name for p in self._playlists if p.id == pid), pid)
+            self.dismiss((pid, name))
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "pl-new-input":
+            name = event.value.strip()
+            if name:
+                self.dismiss(("__new__", name))
+            else:
+                event.input.remove_class("visible")
+                self.query_one("#pl-list", ListView).focus()
+
+    def on_key(self, event: events.Key) -> None:
+        inp = self.query_one("#pl-new-input", Input)
+        if inp.has_focus:
+            if event.key == "escape":
+                event.stop()
+                inp.value = ""
+                inp.remove_class("visible")
+                self.query_one("#pl-list", ListView).focus()
+            return
+
+        lv = self.query_one("#pl-list", ListView)
         now = time.monotonic()
         if event.key == "g":
             event.stop()
@@ -524,9 +667,10 @@ class HelpModal(ModalScreen[None]):
         "  n / p              Next / Previous track\n"
         "  [ / ]              Seek -10s / +10s\n"
         "  - / +              Volume -5% / +5%\n"
-        "  a                  Add selected track to Queue\n"
+        "  a / A              Add to Queue / Add to Playlist\n"
+        "  d                  Download track to ~/Music (or show local path)\n"
         "  f                  Toggle Favorite (♥)\n"
-        "  A / R              Go to Album / Go to Artist (selected or playing track)\n"
+        "  b / R              Go to Album / Go to Artist (selected or playing track)\n"
         "  z / r              Toggle Shuffle / Cycle Repeat (off → all → one)\n"
         "  L / q              Server Login / Quit\n\n"
         "[b]Clip overlay[/]\n"
@@ -841,6 +985,24 @@ class SwingMusicApp(App):
         display: block;
     }
 
+    #best-match-header {
+        display: none;
+        height: 6;
+        padding: 0 1;
+        margin: 0 1;
+        background: transparent;
+        border: round $sw-border;
+    }
+
+    #best-match-header.visible {
+        display: block;
+    }
+
+    #best-match-header.--selected {
+        border: round $sw-blue;
+        background: $sw-sel;
+    }
+
     #artist-header {
         display: none;
         height: 10;
@@ -853,8 +1015,136 @@ class SwingMusicApp(App):
         display: block;
     }
 
+    #album-header {
+        display: none;
+        height: 10;
+        padding: 1 2 0 2;
+        background: transparent;
+        border-bottom: solid $sw-border;
+    }
+
+    #album-header.visible {
+        display: block;
+    }
+
+    #album-header-row {
+        height: 8;
+        background: transparent;
+    }
+
+    #album-detail-cover {
+        width: 18;
+        height: 8;
+        padding: 0 2 0 0;
+        background: transparent;
+    }
+
+    #album-detail-meta {
+        width: 1fr;
+        height: 8;
+        background: transparent;
+    }
+
+    #album-detail-title {
+        color: $sw-fg-bright;
+        text-style: bold;
+        height: 1;
+        margin-top: 1;
+        background: transparent;
+    }
+
+    #album-detail-artist {
+        color: $sw-accent-soft;
+        height: 1;
+        margin-top: 1;
+        background: transparent;
+    }
+
+    #album-detail-stats {
+        color: $sw-muted;
+        height: 1;
+        margin-top: 1;
+        background: transparent;
+    }
+
+    #album-detail-hint {
+        color: $sw-dim;
+        height: 1;
+        margin-top: 1;
+        background: transparent;
+    }
+
+    #album-grid {
+        display: none;
+        width: 1fr;
+        height: 1fr;
+        padding: 1 1 0 2;
+        background: transparent;
+    }
+
+    #album-grid.visible {
+        display: block;
+    }
+
+    .album-grid-row {
+        height: auto;
+        width: 100%;
+        background: transparent;
+    }
+
+    .album-card {
+        height: auto;
+        padding: 0 1;
+        margin: 0 1 1 0;
+        background: transparent;
+        border: round $sw-border;
+    }
+
+    .album-card.--selected {
+        border: round $sw-blue;
+        background: $sw-sel;
+    }
+
+    .album-card-cover {
+        width: 100%;
+        text-align: center;
+        content-align: center middle;
+        background: transparent;
+    }
+
+    .album-card-title {
+        width: 100%;
+        height: 1;
+        color: $sw-fg-bright;
+        text-style: bold;
+        background: transparent;
+    }
+
+    .album-card-artist {
+        width: 100%;
+        height: 1;
+        color: $sw-accent-soft;
+        background: transparent;
+    }
+
+    .album-card-meta {
+        width: 100%;
+        height: 1;
+        color: $sw-dim;
+        background: transparent;
+    }
+
+    #content-table.hidden {
+        display: none;
+    }
+
     #artist-header-row {
         height: 8;
+        background: transparent;
+    }
+
+    #best-match-row {
+        height: 4;
         background: transparent;
     }
 
@@ -865,9 +1155,49 @@ class SwingMusicApp(App):
         background: transparent;
     }
 
+    #best-match-cover {
+        width: 10;
+        height: 4;
+        padding: 0 2 0 0;
+        background: transparent;
+    }
+
     #artist-meta {
         width: 1fr;
         height: 8;
+        background: transparent;
+    }
+
+    #best-match-meta {
+        width: 1fr;
+        height: 4;
+        background: transparent;
+        content-align: left middle;
+    }
+
+    #best-match-badge {
+        color: $sw-yellow;
+        text-style: bold;
+        height: 1;
+        background: transparent;
+    }
+
+    #best-match-title {
+        color: $sw-fg-bright;
+        text-style: bold;
+        height: 1;
+        background: transparent;
+    }
+
+    #best-match-sub {
+        color: $sw-muted;
+        height: 1;
+        background: transparent;
+    }
+
+    #best-match-hint {
+        color: $sw-accent-soft;
+        height: 1;
         background: transparent;
     }
 
@@ -1043,7 +1373,9 @@ class SwingMusicApp(App):
         Binding("z", "toggle_shuffle", "Shuffle", show=False),
         Binding("r", "cycle_repeat", "Repeat", show=False),
         Binding("a", "enqueue_selected", "Queue", show=False),
-        Binding("A", "go_to_album", "Go to Album", show=False),
+        Binding("A", "add_to_playlist", "Add to Playlist", show=False),
+        Binding("d", "download_selected", "Download", show=False),
+        Binding("b", "go_to_album", "Go to Album", show=False),
         Binding("R", "go_to_artist", "Go to Artist", show=False),
         Binding("f", "favorite_selected", "Favorite", show=False),
         Binding("L", "open_login", "Login", show=False),
@@ -1068,6 +1400,7 @@ class SwingMusicApp(App):
             shuffle=self.cfg.shuffle,
             repeat=self.cfg.repeat,
             quality=self.cfg.quality,
+            local_music_dir=self.cfg.local_music_dir,
             on_change=self._on_player_change,
         )
         self.mpris = MPRISService(self.player)
@@ -1088,15 +1421,6 @@ class SwingMusicApp(App):
                 token=self._sub_target_cfg.token,
                 salt=self._sub_target_cfg.salt,
             )
-            if not self.subsonic_client.token and self._sub_target_cfg.username and self._sub_target_cfg.password:
-                try:
-                    # Navidrome (and Subsonic >= 1.16) authenticate via salt.view
-                    self.subsonic_client.fetch_salt()
-                except Exception:
-                    try:
-                        self.subsonic_client.login()
-                    except Exception:
-                        pass
             self.navidrome_bridge = NavidromeBridge(self.subsonic_client)
 
         self.current_view: str = "favorites"
@@ -1126,6 +1450,23 @@ class SwingMusicApp(App):
         self._pending_key: str = ""
         self._pending_key_time: float = 0.0
         self._last_pushed_trackhash: str = ""
+        self._bm_kind: str = ""
+        self._bm_item: Artist | Album | Track | None = None
+        self._bm_selected: bool = False
+        self._offline_mode: bool = False
+        self._local_tracks_cache: list[Track] | None = None
+        self.albums_view_mode: str = "grid"
+        self._album_grid_items: list[Album] = []
+        self._album_grid_index: int = 0
+        self._album_grid_cols: int = 4
+        self._album_grid_gen: int = 0
+        self._album_cache: dict[str, Album] = {}
+        self._albums_list_cache: dict[tuple[bool, str], list[Album]] = {}
+        self._playlist_names: dict[str, str] = {}
+        self._kitty_grid_sent: dict[tuple[str, int, int], int] = {}
+        self._kitty_grid_order: list[tuple[str, int, int]] = []
+        self._album_grid_title: str = ""
+        self._album_grid_last_width: int = 0
 
     def get_css_variables(self) -> dict[str, str]:
         variables = super().get_css_variables()
@@ -1157,11 +1498,28 @@ class SwingMusicApp(App):
                                 yield Static("Songs", id="atab-songs", classes="artist-tab --active")
                                 yield Static("Albums", id="atab-albums", classes="artist-tab")
                                 yield Static("Singles & EPs", id="atab-singles", classes="artist-tab")
+                with Container(id="album-header"):
+                    with Horizontal(id="album-header-row"):
+                        yield Static("", id="album-detail-cover")
+                        with Vertical(id="album-detail-meta"):
+                            yield Static("", id="album-detail-title")
+                            yield Static("", id="album-detail-artist")
+                            yield Static("", id="album-detail-stats")
+                            yield Static("", id="album-detail-hint")
+                with Container(id="best-match-header"):
+                    with Horizontal(id="best-match-row"):
+                        yield Static("", id="best-match-cover")
+                        with Vertical(id="best-match-meta"):
+                            yield Static("★ BEST MATCH", id="best-match-badge")
+                            yield Static("", id="best-match-title")
+                            yield Static("", id="best-match-sub")
+                            yield Static("", id="best-match-hint")
                 with Horizontal(id="content-split"):
                     with Vertical(id="queue-now-playing"):
                         yield Static("", id="qnp-cover")
                         yield Static("[dim]Nothing playing[/]", id="qnp-title")
                         yield Static("", id="qnp-artist")
+                    yield VerticalScroll(id="album-grid")
                     yield DataTable(id="content-table", cursor_type="row")
                 yield Static("j/k: Move   h/l: Back/Open   s: Sort   /: Search   Space: Play/Pause   c: Clip   P: Push to Navidrome   Ctrl+p: Pull from Navidrome   ?: Help", id="status-line")
         with Horizontal(id="player-bar"):
@@ -1181,9 +1539,50 @@ class SwingMusicApp(App):
         if not self.cfg.server_url or not self.cfg.access_token:
             self.action_open_login()
         else:
+            # Show cached favorites immediately on frame 1 while verifying server in background
+            try:
+                cache = load_library_cache()
+                raw_favs = cache.get("favorites")
+                if isinstance(raw_favs, list) and raw_favs:
+                    cached_tracks = [
+                        Track(**{k: v for k, v in d.items() if k in Track.__dataclass_fields__})
+                        for d in raw_favs
+                        if isinstance(d, dict)
+                    ]
+                    cached_tracks = sort_tracks(cached_tracks, self.cfg.sort_mode)
+                    self._render_tracks(f"♥ Favorites ({len(cached_tracks)})", cached_tracks, False)
+            except Exception:
+                pass
             self._verify_and_load()
         target_cfg = self._sub_target_cfg
-        if target_cfg is not None and getattr(target_cfg, "auto_pull_on_start", False) and self.subsonic_client is not None:
+        if (
+            self.subsonic_client is not None
+            and self._sub_target_cfg is not None
+            and not self.subsonic_client.token
+            and self._sub_target_cfg.username
+            and self._sub_target_cfg.password
+        ):
+            self._init_subsonic_auth()
+        elif target_cfg is not None and getattr(target_cfg, "auto_pull_on_start", False) and self.subsonic_client is not None:
+            self._pull_navidrome_worker()
+
+    @work(thread=True)
+    def _init_subsonic_auth(self) -> None:
+        client = self.subsonic_client
+        if client is None:
+            return
+        try:
+            # Navidrome (and Subsonic >= 1.16) authenticate via salt.view
+            client.fetch_salt()
+        except Exception:
+            try:
+                client.login()
+            except Exception:
+                return
+        if (
+            self._sub_target_cfg is not None
+            and getattr(self._sub_target_cfg, "auto_pull_on_start", False)
+        ):
             self._pull_navidrome_worker()
 
     def _on_player_change(self) -> None:
@@ -1242,6 +1641,27 @@ class SwingMusicApp(App):
                 return text
         art = render_cover_art(img_bytes, cols=cols, rows=rows)
         return art if art.plain else None
+
+    def _kitty_grid_cover_id(self, ckey: str, cols: int, rows: int) -> int:
+        image_id = zlib.crc32(f"grid:{ckey}:{cols}x{rows}".encode()) & 0xFFFFFF or 1
+        while image_id in CLIP_IMAGE_IDS or image_id in self._kitty_sent.values():
+            image_id = (image_id + 1) & 0xFFFFFF or 1
+        return image_id
+
+    def _apply_kitty_grid_cover(self, key: tuple[str, int, int], image_id: int, payload: str, cols: int, rows: int) -> Text | None:
+        if key in self._kitty_grid_sent:
+            return kitty_placeholder(self._kitty_grid_sent[key], cols, rows)
+        if not payload:
+            return None
+        self._terminal_write(payload)
+        self._kitty_grid_sent[key] = image_id
+        self._kitty_grid_order.append(key)
+        while len(self._kitty_grid_order) > 64:
+            old_key = self._kitty_grid_order.pop(0)
+            old_id = self._kitty_grid_sent.pop(old_key, None)
+            if old_id:
+                self._terminal_write(kitty_delete_payload(old_id))
+        return kitty_placeholder(image_id, cols, rows)
 
     def _kitty_cover(self, ckey: str, img_bytes: bytes, cols: int, rows: int) -> Text | None:
         """Send the image to kitty (once) and return a placeholder grid."""
@@ -1399,21 +1819,37 @@ class SwingMusicApp(App):
 
     @work(thread=True)
     def _verify_and_load(self) -> None:
-        ok, info = self.api.check_auth()
+        urls = self.cfg.effective_server_urls()
+        ok, active_url, info = self.api.check_auth_multi(urls, timeout=4.0)
         if ok:
+            self._offline_mode = False
+            if active_url != self.cfg.server_url:
+                self.cfg.server_url = active_url
+                self.cfg.save()
             self.call_from_thread(
                 self.query_one("#server-badge", Static).update,
-                f"[{C.green}]●[/] {info}\n[dim]{self.cfg.server_url.replace('http://', '').replace('https://', '')}[/]",
+                f"[{C.green}]●[/] {info}\n[dim]{active_url.replace('http://', '').replace('https://', '')}[/]",
+            )
+            self._flush_pending_playlist_adds()
+            self.call_from_thread(self._load_current_view)
+        elif info in ("HTTP 401", "HTTP 403"):
+            self.call_from_thread(self._open_login_with_error, f"Session expired ({info})")
+        else:
+            # Server unreachable (offline) -> stay usable with local ~/Music & saved queue
+            self._offline_mode = True
+            self.call_from_thread(
+                self.query_one("#server-badge", Static).update,
+                f"[{C.yellow}]●[/] Offline\n[dim]{self.cfg.local_music_dir}[/]",
             )
             self.call_from_thread(self._load_current_view)
-        else:
-            self.call_from_thread(self._open_login_with_error, f"Session expired or unreachable ({info})")
 
     def _open_login_with_error(self, msg: str) -> None:
-        self.push_screen(LoginModal(self.cfg.server_url, self.cfg.username, msg), self._handle_login_result)
+        joined = ", ".join(self.cfg.effective_server_urls()) or self.cfg.server_url
+        self.push_screen(LoginModal(joined, self.cfg.username, msg), self._handle_login_result)
 
     def action_open_login(self) -> None:
-        self.push_screen(LoginModal(self.cfg.server_url, self.cfg.username), self._handle_login_result)
+        joined = ", ".join(self.cfg.effective_server_urls()) or self.cfg.server_url
+        self.push_screen(LoginModal(joined, self.cfg.username), self._handle_login_result)
 
     def _handle_login_result(self, result: tuple[str, str, str] | None) -> None:
         if result is None:
@@ -1422,18 +1858,29 @@ class SwingMusicApp(App):
         self._do_login(url, user, pw)
 
     @work(thread=True)
-    def _do_login(self, url: str, user: str, pw: str) -> None:
-        ok, token, msg = self.api.login(url, user, pw)
+    def _do_login(self, raw_urls: str, user: str, pw: str) -> None:
+        urls = parse_server_urls(raw_urls)
+        ok = False
+        token = ""
+        msg = "No server URL configured"
+        active_url = urls[0] if urls else ""
+        for u in urls:
+            ok, token, msg = self.api.login(u, user, pw)
+            if ok:
+                active_url = u
+                break
         if ok:
-            self.cfg.server_url = url
+            self._offline_mode = False
+            self.cfg.server_urls = urls
+            self.cfg.server_url = active_url
             self.cfg.username = user
             self.cfg.access_token = token
             self.cfg.save()
             self.call_from_thread(
                 self.query_one("#server-badge", Static).update,
-                f"[{C.green}]●[/] {user}\n[dim]{url.replace('http://', '').replace('https://', '')}[/]",
+                f"[{C.green}]●[/] {user}\n[dim]{active_url.replace('http://', '').replace('https://', '')}[/]",
             )
-            self.call_from_thread(self._set_status, f"Connected to {url} as {user}")
+            self.call_from_thread(self._set_status, f"Connected to {active_url} as {user}")
             self.call_from_thread(self._load_current_view)
         else:
             self.call_from_thread(self._open_login_with_error, f"Login failed: {msg}")
@@ -1452,6 +1899,21 @@ class SwingMusicApp(App):
             except Exception:
                 pass
             self.call_after_refresh(self._queue_after_resize)
+        elif self._in_album_grid() and self._album_grid_items:
+            try:
+                sidebar_w = self.query_one("#sidebar").size.width or 22
+            except Exception:
+                sidebar_w = 22
+            est_w = max(20, event.size.width - sidebar_w)
+            if abs(est_w - self._album_grid_last_width) >= 6:
+                self.call_after_refresh(self._reflow_album_grid_if_needed, est_w)
+
+    def _reflow_album_grid_if_needed(self, est_w: int = 0) -> None:
+        if not self._in_album_grid() or not self._album_grid_items:
+            return
+        w = est_w or self.query_one("#content-split", Horizontal).size.width
+        if w > 0 and abs(w - self._album_grid_last_width) >= 6:
+            self._render_album_grid(self._album_grid_items, self._album_grid_title or None, force_width=w)
 
     def _queue_after_resize(self) -> None:
         if self.current_view == "queue" and not self.subview_stack:
@@ -1498,6 +1960,12 @@ class SwingMusicApp(App):
 
     def _in_artist_view(self) -> bool:
         return bool(self.subview_stack and self.subview_stack[-1][0] == "artist")
+
+    def _in_album_view(self) -> bool:
+        return bool(self.subview_stack and self.subview_stack[-1][0] == "album")
+
+    def _in_album_grid(self) -> bool:
+        return self.current_view == "albums" and not self.subview_stack and self.albums_view_mode == "grid"
 
     def _update_sort_badge(self) -> None:
         if self.subview_stack and self.subview_stack[-1][0] == "album" and self.cfg.sort_mode in ("newest", "oldest", "default"):
@@ -1557,6 +2025,17 @@ class SwingMusicApp(App):
         self._update_sort_badge()
         if not self._in_artist_view():
             self.query_one("#artist-header", Container).remove_class("visible")
+        if not self._in_album_view():
+            self.query_one("#album-header", Container).remove_class("visible")
+        if not self._in_album_grid():
+            self._album_grid_gen += 1
+            self.query_one("#album-grid", VerticalScroll).remove_class("visible")
+            self.query_one("#content-table", DataTable).remove_class("hidden")
+        if not (self.current_view == "home" and not self.subview_stack and self.last_search_query.strip()):
+            self._set_bm_selected(False)
+            self._bm_kind = ""
+            self._bm_item = None
+            self.query_one("#best-match-header", Container).remove_class("visible")
         qnp = self.query_one("#queue-now-playing", Vertical)
         if self.current_view == "queue" and not self.subview_stack:
             qnp.add_class("visible")
@@ -1583,6 +2062,97 @@ class SwingMusicApp(App):
         self.call_from_thread(self._set_status, "Loading…")
         q = self.last_search_query.strip()
         ql = q.lower()
+        if subview_stack:
+            kind, key = subview_stack[-1]
+            if kind == "album" and key.startswith("local_album:"):
+                if self._local_tracks_cache is None:
+                    self._local_tracks_cache = scan_local_tracks(self.cfg.local_music_dir)
+                tracks = local_album_tracks(self._local_tracks_cache, key)
+                if sort_mode not in ("newest", "oldest", "default"):
+                    tracks = sort_tracks(tracks, sort_mode)
+                alb = self._album_cache.get(key)
+                if alb is None:
+                    first = tracks[0] if tracks else None
+                    alb = Album(
+                        albumhash=key,
+                        title=first.album if first and first.album else key.split("/")[-1],
+                        artists=first.artists if first else "Unknown Artist",
+                        trackcount=len(tracks),
+                        duration=sum(t.duration for t in tracks),
+                        image=first.filepath if first else "",
+                    )
+                self.call_from_thread(self._render_album_header, alb, tracks, True)
+                if ql:
+                    full = tracks
+                    tracks = [t for t in full if ql in t.title.lower() or ql in t.artists.lower() or ql in t.album.lower()]
+                    self.call_from_thread(self._render_tracks, f"Album • {alb.title} • Filter: \"{q}\" ({len(tracks)})", tracks, True, full)
+                else:
+                    self.call_from_thread(self._render_tracks, f"Album • {alb.title}", tracks, True)
+                return
+
+        if self._offline_mode:
+            cache = load_library_cache()
+            if subview_stack:
+                kind, key = subview_stack[-1]
+                if kind == "playlist":
+                    raw_pl = (cache.get("playlist_tracks") or {}).get(key) or []
+                    tracks = [Track(**{k: v for k, v in d.items() if k in Track.__dataclass_fields__}) for d in raw_pl if isinstance(d, dict)]
+                    tracks = sort_tracks(tracks, sort_mode)
+                    pl_name = self._playlist_names.get(key) or next(
+                        (p.name for p in self._load_cached_playlists() if p.id == key),
+                        "",
+                    )
+                    pl_label = f"{pl_name} (Offline)" if pl_name else "Offline Playlist"
+                    if ql:
+                        full = tracks
+                        tracks = [t for t in full if ql in t.title.lower() or ql in t.artists.lower() or ql in t.album.lower()]
+                        self.call_from_thread(self._render_tracks, f"{pl_label} • Filter: \"{q}\" ({len(tracks)})", tracks, True, full)
+                    else:
+                        self.call_from_thread(self._render_tracks, f"{pl_label} ({len(tracks)} tracks)", tracks, True)
+                    return
+
+            if view == "albums":
+                if self._local_tracks_cache is None:
+                    self._local_tracks_cache = scan_local_tracks(self.cfg.local_music_dir)
+                albums = group_local_albums(self._local_tracks_cache)
+                for a in albums:
+                    self._album_cache[a.albumhash] = a
+                albums = self._sort_albums_list(albums, sort_mode)
+                if ql:
+                    albums = [a for a in albums if ql in a.title.lower() or ql in a.artists.lower()]
+                    self.call_from_thread(self._render_albums, albums, f"Albums (Offline) • Search: \"{q}\" ({len(albums)})")
+                else:
+                    self.call_from_thread(self._render_albums, albums, f"Albums (Offline) ({len(albums)})")
+                return
+
+            if view == "favorites" and isinstance(cache.get("favorites"), list) and cache["favorites"]:
+                tracks = [Track(**{k: v for k, v in d.items() if k in Track.__dataclass_fields__}) for d in cache["favorites"] if isinstance(d, dict)]
+                tracks = sort_tracks(tracks, sort_mode)
+                if ql:
+                    full = tracks
+                    tracks = [t for t in full if ql in t.title.lower() or ql in t.artists.lower() or ql in t.album.lower()]
+                    self.call_from_thread(self._render_tracks, f"♥ Favorites (Offline) • Filter: \"{q}\" ({len(tracks)})", tracks, False, full)
+                else:
+                    self.call_from_thread(self._render_tracks, f"♥ Favorites (Offline) ({len(tracks)})", tracks, False)
+                return
+
+            if view == "playlists" and isinstance(cache.get("playlists"), list):
+                playlists = [Playlist(**{k: v for k, v in d.items() if k in Playlist.__dataclass_fields__}) for d in cache["playlists"] if isinstance(d, dict)]
+                if ql:
+                    playlists = [p for p in playlists if ql in p.name.lower()]
+                self.call_from_thread(self._render_playlists, playlists, f"Playlists (Offline) ({len(playlists)})")
+                return
+
+            if self._local_tracks_cache is None:
+                self._local_tracks_cache = scan_local_tracks(self.cfg.local_music_dir)
+            tracks = sort_tracks(list(self._local_tracks_cache), sort_mode)
+            if ql:
+                full = tracks
+                tracks = [t for t in full if ql in t.title.lower() or ql in t.artists.lower() or ql in t.album.lower()]
+                self.call_from_thread(self._render_tracks, f"Offline • {self.cfg.local_music_dir} • Filter: \"{q}\" ({len(tracks)})", tracks, False, full)
+            else:
+                self.call_from_thread(self._render_tracks, f"Offline • {self.cfg.local_music_dir} ({len(tracks)} local tracks)", tracks, False)
+            return
         try:
             if subview_stack:
                 kind, key = subview_stack[-1]
@@ -1595,11 +2165,36 @@ class SwingMusicApp(App):
                     tracks = self.api.get_album_tracks(key)
                     if sort_mode not in ("newest", "oldest", "default"):
                         tracks = sort_tracks(tracks, sort_mode)
-                    album_name = tracks[0].album if tracks and tracks[0].album else ""
+                    alb = self._album_cache.get(key)
+                    album_name = (alb.title if alb else "") or (tracks[0].album if tracks and tracks[0].album else "")
+                    if alb is None:
+                        first = tracks[0] if tracks else None
+                        alb = Album(
+                            albumhash=key,
+                            title=album_name or "Album",
+                            artists=first.artists if first else "Unknown Artist",
+                            trackcount=len(tracks),
+                            date=first.date if first else 0,
+                            duration=sum(t.duration for t in tracks),
+                            image=first.image if first else "",
+                        )
+                    self.call_from_thread(self._render_album_header, alb, tracks, False)
                     label = f"Album • {album_name}" if album_name else "Album"
                 else:
                     tracks = sort_tracks(self.api.get_playlist_tracks(key), sort_mode)
-                    label = "Playlist"
+                    try:
+                        save_library_cache("playlist_tracks", [asdict(t) for t in tracks], key=key)
+                    except Exception:
+                        pass
+                    pl_name = self._playlist_names.get(key, "")
+                    if not pl_name:
+                        try:
+                            for pl in self.api.get_playlists():
+                                self._playlist_names[pl.id] = pl.name
+                            pl_name = self._playlist_names.get(key, "")
+                        except Exception:
+                            pass
+                    label = pl_name or "Playlist"
                 if ql:
                     full = tracks
                     tracks = [t for t in full if ql in t.title.lower() or ql in t.artists.lower() or ql in t.album.lower()]
@@ -1610,8 +2205,16 @@ class SwingMusicApp(App):
 
             if view == "home":
                 if q:
-                    tracks = sort_tracks(self.api.search_tracks(q), sort_mode)
-                    self.call_from_thread(self._render_tracks, f"Home • Search Tracks: \"{q}\" ({len(tracks)})", tracks, False)
+                    top_res = self.api.search_top(q)
+                    extra_tracks = self.api.search_tracks(q, limit=40)
+                    seen_th = {t.trackhash for t in top_res.tracks if t.trackhash}
+                    for t in extra_tracks:
+                        if t.trackhash not in seen_th:
+                            top_res.tracks.append(t)
+                            seen_th.add(t.trackhash)
+                    if sort_mode not in ("default", "popularity"):
+                        top_res.tracks = sort_tracks(top_res.tracks, sort_mode)
+                    self.call_from_thread(self._render_top_search, q, top_res)
                 else:
                     tracks = sort_tracks(self.api.get_recently_added(80), sort_mode)
                     self.call_from_thread(self._render_tracks, f"Home • Recently Added ({len(tracks)})", tracks, False)
@@ -1620,7 +2223,11 @@ class SwingMusicApp(App):
                 self.current_folder_path = res.path
                 self.call_from_thread(self._render_folder, res)
             elif view == "favorites":
-                tracks = sort_tracks(self.api.get_favorites(500), sort_mode)
+                tracks = sort_tracks(self.api.get_favorites(5000), sort_mode)
+                try:
+                    save_library_cache("favorites", [asdict(t) for t in tracks])
+                except Exception:
+                    pass
                 if ql:
                     full = tracks
                     tracks = [t for t in full if ql in t.title.lower() or ql in t.artists.lower() or ql in t.album.lower()]
@@ -1632,10 +2239,16 @@ class SwingMusicApp(App):
                     albums = self.api.search_albums(q)
                     self.call_from_thread(self._render_albums, albums, f"Albums • Search: \"{q}\" ({len(albums)})")
                 else:
-                    rev = sort_mode in ("newest", "title_desc", "duration_desc")
-                    sby = "title" if sort_mode.startswith("title") else ("duration" if sort_mode.startswith("duration") else "created_date")
-                    albums = self.api.get_albums(5000, sort_by=sby, reverse=rev)
-                    self.call_from_thread(self._render_albums, albums)
+                    cache_key = (False, sort_mode)
+                    cached_albs = self._albums_list_cache.get(cache_key)
+                    if cached_albs is not None:
+                        self.call_from_thread(self._render_albums, cached_albs)
+                    else:
+                        rev = sort_mode in ("newest", "title_desc", "duration_desc")
+                        sby = "title" if sort_mode.startswith("title") else ("duration" if sort_mode.startswith("duration") else "created_date")
+                        albums = self.api.get_albums(5000, sort_by=sby, reverse=rev)
+                        self._albums_list_cache[cache_key] = albums
+                        self.call_from_thread(self._render_albums, albums)
             elif view == "artists":
                 if q:
                     artists = self.api.search_artists(q)
@@ -1646,6 +2259,10 @@ class SwingMusicApp(App):
                     self.call_from_thread(self._render_artists, artists)
             elif view == "playlists":
                 playlists = self.api.get_playlists()
+                try:
+                    save_library_cache("playlists", [asdict(p) for p in playlists])
+                except Exception:
+                    pass
                 if ql:
                     playlists = [p for p in playlists if ql in p.name.lower()]
                     self.call_from_thread(self._render_playlists, playlists, f"Playlists • Filter: \"{q}\" ({len(playlists)})")
@@ -1692,6 +2309,132 @@ class SwingMusicApp(App):
 
         self._set_status(f"{len(res.folders)} folders, {len(res.tracks)} tracks  •  j/k: Move  l/Enter: Open/Play  h: Up  s: Sort")
 
+    def _track_badges(self, track: Track) -> str:
+        fav = "♥" if track.is_favorite else ""
+        local = "↓" if resolve_local_path(track.filepath, self.cfg.local_music_dir) is not None else ""
+        return f"{fav}{local}"
+
+    def _set_bm_selected(self, selected: bool) -> None:
+        self._bm_selected = selected and (self._bm_item is not None)
+        bm = self.query_one("#best-match-header", Container)
+        table = self.query_one("#content-table", DataTable)
+        if self._bm_selected:
+            bm.add_class("--selected")
+            table.show_cursor = False
+        else:
+            bm.remove_class("--selected")
+            table.show_cursor = True
+
+    def _activate_best_match(self) -> None:
+        kind, obj = self._bm_kind, self._bm_item
+        if obj is None:
+            return
+        self._set_bm_selected(False)
+        if kind == "artist" and isinstance(obj, Artist):
+            self.last_search_query = ""
+            self.artist_tab = "songs"
+            self.artist_sort_mode = "popularity"
+            self.subview_stack.append(("artist", obj.artisthash))
+            self._load_current_view()
+        elif kind == "album" and isinstance(obj, Album):
+            self.last_search_query = ""
+            self.subview_stack.append(("album", obj.albumhash))
+            self._load_current_view()
+        elif kind == "track" and isinstance(obj, Track):
+            ctx = [obj] + [t for t in self.current_tracks if t.trackhash != obj.trackhash]
+            self.player.play_tracks(ctx, start_index=0)
+            self._set_status(f"Playing: {obj.title} — {obj.artists}")
+
+    def _render_top_search(self, query: str, res: TopSearchResult) -> None:
+        self.query_one("#view-title", Static).update(f"Search: \"{query}\"")
+
+        table = self._reset_table(["#", "Title / Match", "Artist / Info", "Album / Type", "Time", "♥"])
+        self.current_tracks = list(res.tracks)
+        self.playback_context = list(res.tracks)
+
+        # Compact, selectable Best Match header card with artwork (no duplicate row in table)
+        bm_header = self.query_one("#best-match-header", Container)
+        self._bm_kind = res.top_kind
+        self._bm_item = res.top_item
+        if res.top_item is not None:
+            bm_header.add_class("visible")
+            bm_cover = self.query_one("#best-match-cover", Static)
+            bm_badge = self.query_one("#best-match-badge", Static)
+            bm_title = self.query_one("#best-match-title", Static)
+            bm_sub = self.query_one("#best-match-sub", Static)
+            bm_hint = self.query_one("#best-match-hint", Static)
+
+            if res.top_kind == "artist" and isinstance(res.top_item, Artist):
+                a = res.top_item
+                ckey = f"bm:artist:{a.artisthash or a.name}"
+                fallback = Text("\n  ♪\n", style=f"bold {C.accent}")
+                bm_badge.update("★ BEST MATCH · ARTIST")
+                bm_title.update(a.name)
+                bm_sub.update(f"{a.trackcount} songs · {a.albumcount} albums")
+                bm_hint.update("Enter/l: Open Artist  •  j: Tracks below")
+            elif res.top_kind == "album" and isinstance(res.top_item, Album):
+                alb = res.top_item
+                ckey = f"bm:album:{alb.albumhash or alb.title}"
+                fallback = Text("\n  ◎\n", style=f"bold {C.accent}")
+                bm_badge.update("★ BEST MATCH · ALBUM")
+                bm_title.update(alb.title)
+                yr = fmt_year(alb.date)
+                bm_sub.update(f"{alb.artists}" + (f" · {yr}" if yr else ""))
+                bm_hint.update("Enter/l: Open Album  •  j: Tracks below")
+            elif res.top_kind == "track" and isinstance(res.top_item, Track):
+                t = res.top_item
+                ckey = f"bm:track:{t.trackhash or t.title}"
+                fallback = Text("\n  ♫\n", style=f"bold {C.accent}")
+                bm_badge.update("★ BEST MATCH · TRACK")
+                bm_title.update(t.title)
+                dur = fmt_time(t.duration)
+                bm_sub.update(f"{t.artists}" + (f" · {t.album}" if t.album else "") + f" · {dur}")
+                bm_hint.update("Enter/l: Play  •  a: Queue  A: Playlist  d: Download  •  j: More")
+            else:
+                ckey = "bm:none"
+                fallback = Text("\n  ♪\n", style=f"bold {C.accent}")
+
+            art_text = self._cover_text(ckey, res.top_image_bytes, 8, 4) if res.top_image_bytes else None
+            bm_cover.update(art_text if art_text is not None else fallback)
+            self._set_bm_selected(True)
+        else:
+            self._set_bm_selected(False)
+            bm_header.remove_class("visible")
+
+        # Tracks section (right under Best Match card)
+        if res.tracks:
+            for i, t in enumerate(res.tracks, start=1):
+                table.add_row(
+                    self._track_marker(t, i),
+                    t.title,
+                    t.artists,
+                    t.album,
+                    fmt_time(t.duration),
+                    self._track_badges(t),
+                )
+                self.rows_meta.append(("track", t))
+                self._row_numbers[table.row_count - 1] = str(i)
+                if self._is_current_track(t):
+                    self._list_marker_row = table.row_count - 1
+
+        # Albums section
+        if res.albums:
+            table.add_row("", Text("── Albums ──", style=f"bold {C.muted}"), "", "", "", "")
+            self.rows_meta.append(("header", None))
+            for alb in res.albums[:12]:
+                table.add_row("◎", alb.title, alb.artists, "Album", fmt_year(alb.date), "")
+                self.rows_meta.append(("album", alb))
+
+        # Artists section
+        if res.artists:
+            table.add_row("", Text("── Artists ──", style=f"bold {C.muted}"), "", "", "", "")
+            self.rows_meta.append(("header", None))
+            for a in res.artists[:12]:
+                table.add_row("♪", a.name, f"{a.trackcount} tracks · {a.albumcount} albums", "Artist", "", "")
+                self.rows_meta.append(("artist", a))
+
+        self._set_status(f"Search \"{query}\"  •  Enter/l: Open/Play  j/k: Navigate  a: Queue  A: Playlist  d: Download  Esc: Clear")
+
     def _render_tracks(
         self,
         title: str,
@@ -1707,13 +2450,12 @@ class SwingMusicApp(App):
         self.current_tracks = list(tracks)
         self.playback_context = list(playback_tracks) if playback_tracks is not None else list(tracks)
         for i, t in enumerate(tracks, start=1):
-            fav = "♥" if t.is_favorite else ""
-            table.add_row(self._track_marker(t, i), t.title, t.artists, t.album, fmt_time(t.duration), fav)
+            table.add_row(self._track_marker(t, i), t.title, t.artists, t.album, fmt_time(t.duration), self._track_badges(t))
             self.rows_meta.append(("track", t))
             self._row_numbers[table.row_count - 1] = str(i)
             if self._is_current_track(t):
                 self._list_marker_row = table.row_count - 1
-        self._set_status(f"{len(tracks)} tracks  •  Enter/l: Play  a: Queue  f: Favorite  s: Sort  /: Search")
+        self._set_status(f"{len(tracks)} tracks  •  Enter/l: Play  a: Queue  A: Playlist  d: Download  f: Fav  s: Sort  /: Search")
 
     def _sort_albums_list(self, albums: list[Album], mode: str) -> list[Album]:
         if mode in ("oldest", "release_asc"):
@@ -1812,8 +2554,28 @@ class SwingMusicApp(App):
                 self.artist_tab = tab
                 self.last_search_query = ""
                 self._load_current_view()
+            return
+        if self._in_album_grid():
+            cur = widget
+            while cur is not None:
+                cid = getattr(cur, "id", None) or ""
+                if cid.startswith("albcard-"):
+                    try:
+                        idx = int(cid[len("albcard-") :])
+                    except ValueError:
+                        return
+                    if idx == self._album_grid_index:
+                        self._open_selected_album_grid()
+                    else:
+                        self._set_album_grid_index(idx, scroll=False)
+                    return
+                cur = getattr(cur, "parent", None)
 
     def action_next_artist_tab(self) -> None:
+        if self.current_view == "albums" and not self.subview_stack:
+            self.albums_view_mode = "list" if self.albums_view_mode == "grid" else "grid"
+            self._load_current_view()
+            return
         if not self._in_artist_view():
             return
         tabs = ["songs", "albums", "singles"]
@@ -1822,6 +2584,10 @@ class SwingMusicApp(App):
         self._load_current_view()
 
     def action_prev_artist_tab(self) -> None:
+        if self.current_view == "albums" and not self.subview_stack:
+            self.albums_view_mode = "list" if self.albums_view_mode == "grid" else "grid"
+            self._load_current_view()
+            return
         if not self._in_artist_view():
             return
         tabs = ["songs", "albums", "singles"]
@@ -1829,13 +2595,288 @@ class SwingMusicApp(App):
         self.last_search_query = ""
         self._load_current_view()
 
+    def _render_album_header(self, album: Album, tracks: list[Track], offline: bool = False) -> None:
+        header = self.query_one("#album-header", Container)
+        header.add_class("visible")
+        cover = self.query_one("#album-detail-cover", Static)
+        ckey = f"album:{album.albumhash or album.title}"
+        cached = self.cover_cache.get(ckey)
+        if cached:
+            art = self._cover_text(ckey, cached, 16, 8)
+            cover.update(art if art is not None else Text("\n\n   ◎\n", style=f"bold {C.accent}"))
+        else:
+            cover.update(Text("\n\n   ◎\n", style=f"bold {C.accent}"))
+            self._fetch_album_header_cover(album, offline)
+
+        self.query_one("#album-detail-title", Static).update(album.title)
+        self.query_one("#album-detail-artist", Static).update(album.artists)
+        parts: list[str] = []
+        yr = fmt_year(album.date) if album.date and album.date < 3000 else ""
+        if yr:
+            parts.append(yr)
+        parts.append(f"{len(tracks)} track{'s' if len(tracks) != 1 else ''}")
+        total_dur = album.duration or sum(t.duration for t in tracks)
+        if total_dur:
+            parts.append(fmt_total_duration(total_dur))
+        if offline:
+            parts.append("Offline")
+        self.query_one("#album-detail-stats", Static).update("  •  ".join(parts))
+        self.query_one("#album-detail-hint", Static).update("Enter/l: Play  •  a: Queue  •  A: Playlist  •  d: Download  •  h: Back")
+
+    @work(thread=True, exclusive=False)
+    def _fetch_album_header_cover(self, album: Album, offline: bool) -> None:
+        ckey = f"album:{album.albumhash or album.title}"
+        raw = self.cover_cache.get(ckey)
+        if not raw:
+            try:
+                if offline or album.albumhash.startswith("local_album:"):
+                    raw = extract_local_cover_bytes(album.image)
+                else:
+                    raw = self.api.get_album_cover_bytes(album)
+            except Exception:
+                raw = b""
+            if raw:
+                self.cover_cache[ckey] = raw
+        if not raw:
+            return
+        self.call_from_thread(self._apply_album_header_cover, album.albumhash, ckey, raw)
+
+    def _apply_album_header_cover(self, albumhash: str, ckey: str, raw: bytes) -> None:
+        if not self._in_album_view() or self.subview_stack[-1][1] != albumhash:
+            return
+        art = self._cover_text(ckey, raw, 16, 8)
+        if art is not None:
+            try:
+                self.query_one("#album-detail-cover", Static).update(art)
+            except Exception:
+                pass
+
+    def _album_placeholder_art(self, cols: int, rows: int) -> Text:
+        t = Text()
+        mid = rows // 2
+        for r in range(rows):
+            if r == mid:
+                line = "◎".center(cols)
+                t.append(line, style=f"bold {C.dim}")
+            else:
+                t.append(" " * cols)
+            if r < rows - 1:
+                t.append("\n")
+        return t
+
+    def _trunc(self, s: str, width: int) -> str:
+        s = (s or "").replace("\n", " ").strip()
+        if width <= 1:
+            return s[:1]
+        return s if len(s) <= width else s[: width - 1] + "…"
+
+    def _render_album_grid(self, albums: list[Album], title: str | None = None, force_width: int = 0) -> None:
+        self._album_grid_gen += 1
+        gen = self._album_grid_gen
+        self._album_grid_items = list(albums)
+        for a in albums:
+            self._album_cache[a.albumhash] = a
+        if self._album_grid_index >= len(albums):
+            self._album_grid_index = max(0, len(albums) - 1)
+        if self._album_grid_index < 0:
+            self._album_grid_index = 0
+
+        display_title = title or f"Albums ({len(albums)})"
+        self._album_grid_title = display_title
+        self.query_one("#view-title", Static).update(display_title)
+
+        table = self.query_one("#content-table", DataTable)
+        table.add_class("hidden")
+        grid = self.query_one("#album-grid", VerticalScroll)
+        grid.add_class("visible")
+
+        avail_w = force_width or self.query_one("#content-split", Horizontal).size.width
+        if avail_w <= 0:
+            avail_w = max(40, self.size.width - 26)
+        self._album_grid_last_width = avail_w
+        usable_w = max(20, avail_w - 4)
+
+        # Pick responsive card width & column count (works from narrow panes to ultrawide)
+        if usable_w < 34:
+            cols = 1
+            card_w = min(28, usable_w - 1)
+        elif usable_w < 54:
+            cols = 2
+            card_w = max(18, (usable_w - 2) // 2)
+        else:
+            target_card_w = 22
+            cols = max(2, min(6, usable_w // target_card_w))
+            card_w = max(18, (usable_w - cols) // cols)
+
+        inner_w = max(12, card_w - 4)  # border (2) + horizontal padding (2)
+        cover_cols = inner_w
+        cover_rows = max(4, min(9, round(cover_cols * 0.45)))
+        self._album_grid_cols = cols
+
+        grid.remove_children()
+        placeholder = self._album_placeholder_art(cover_cols, cover_rows)
+
+        if not albums:
+            grid.mount(Static("No albums found.", classes="album-card-meta"))
+            self._set_status("0 albums  •  v: List view  /: Search  s: Sort")
+            return
+
+        # Mount cards in rows (cap DOM mount at 60 cards for instant navigation)
+        visible_albums = albums[:60]
+        self._album_grid_items = visible_albums
+        rows_widgets: list[Horizontal] = []
+        for r_start in range(0, len(visible_albums), cols):
+            chunk = visible_albums[r_start : r_start + cols]
+            cards: list[Vertical] = []
+            for offset, alb in enumerate(chunk):
+                idx = r_start + offset
+                ckey = f"album:{alb.albumhash or alb.title}"
+                gkey = (ckey, cover_cols, cover_rows)
+                if self.kitty_images and gkey in self._kitty_grid_sent:
+                    art = kitty_placeholder(self._kitty_grid_sent[gkey], cover_cols, cover_rows)
+                else:
+                    cached = self.cover_cache.get(ckey)
+                    art = render_cover_art(cached, cols=cover_cols, rows=cover_rows) if (cached and not self.kitty_images) else None
+                cover_w = Static(art if (art is not None and art.plain) else placeholder, id=f"albcover-{idx}", classes="album-card-cover")
+                yr = fmt_year(alb.date) if alb.date and alb.date < 3000 else ""
+                meta_parts = [p for p in (yr, f"{alb.trackcount} trk" if alb.trackcount > 0 else "") if p]
+                title_w = Static(self._trunc(alb.title, inner_w), classes="album-card-title")
+                artist_w = Static(self._trunc(alb.artists, inner_w), classes="album-card-artist")
+                meta_w = Static(self._trunc(" • ".join(meta_parts), inner_w), classes="album-card-meta")
+
+                card = Vertical(cover_w, title_w, artist_w, meta_w, id=f"albcard-{idx}", classes="album-card")
+                card.styles.width = card_w
+                if idx == self._album_grid_index:
+                    card.add_class("--selected")
+                cards.append(card)
+            rows_widgets.append(Horizontal(*cards, classes="album-grid-row"))
+
+        grid.mount(*rows_widgets)
+        extra = f" (showing {len(visible_albums)}/{len(albums)} — /: search)" if len(albums) > len(visible_albums) else ""
+        self._set_status(
+            f"{len(albums)} albums{extra}  •  hjkl: Move  Enter: Open  v: List view  /: Search  s: Sort"
+        )
+        self._load_album_grid_covers(gen, list(visible_albums), cover_cols, cover_rows, self._album_grid_index)
+
+    def _set_album_grid_index(self, new_idx: int, scroll: bool = True) -> None:
+        items = self._album_grid_items
+        if not items:
+            return
+        new_idx = max(0, min(len(items) - 1, new_idx))
+        old_idx = self._album_grid_index
+        self._album_grid_index = new_idx
+        if old_idx != new_idx:
+            try:
+                self.query_one(f"#albcard-{old_idx}", Vertical).remove_class("--selected")
+            except Exception:
+                pass
+        try:
+            card = self.query_one(f"#albcard-{new_idx}", Vertical)
+            card.add_class("--selected")
+            if scroll:
+                card.scroll_visible(animate=False)
+        except Exception:
+            pass
+
+    def _open_selected_album_grid(self) -> None:
+        if not self._album_grid_items:
+            return
+        idx = max(0, min(len(self._album_grid_items) - 1, self._album_grid_index))
+        alb = self._album_grid_items[idx]
+        if alb.albumhash:
+            self._album_cache[alb.albumhash] = alb
+            self.subview_stack.append(("album", alb.albumhash))
+            self.last_search_query = ""
+            self._load_current_view()
+
+    @work(thread=True, exclusive=True, group="album_grid_covers")
+    def _load_album_grid_covers(
+        self,
+        gen: int,
+        albums: list[Album],
+        cover_cols: int,
+        cover_rows: int,
+        focus_idx: int,
+    ) -> None:
+        # Prioritize cards near the current cursor first so visible covers pop in right away.
+        order = sorted(range(len(albums)), key=lambda i: abs(i - focus_idx))
+        for idx in order:
+            if not self.is_running or gen != self._album_grid_gen:
+                return
+            alb = albums[idx]
+            ckey = f"album:{alb.albumhash or alb.title}"
+            gkey = (ckey, cover_cols, cover_rows)
+            if self.kitty_images and gkey in self._kitty_grid_sent:
+                continue
+            raw = self.cover_cache.get(ckey)
+            if raw is None:
+                try:
+                    if self._offline_mode or alb.albumhash.startswith("local_album:"):
+                        raw = extract_local_cover_bytes(alb.image)
+                    else:
+                        raw = self.api.get_album_cover_bytes(alb)
+                except Exception:
+                    raw = b""
+                if raw:
+                    self.cover_cache[ckey] = raw
+            if not raw:
+                continue
+            if self.kitty_images:
+                image_id = self._kitty_grid_cover_id(ckey, cover_cols, cover_rows)
+                payload = kitty_image_payload(raw, image_id, cover_cols, cover_rows)
+                if payload and self.is_running and gen == self._album_grid_gen:
+                    self.call_from_thread(
+                        self._update_album_card_kitty, gen, idx, gkey, image_id, payload, cover_cols, cover_rows
+                    )
+                continue
+            art = render_cover_art(raw, cols=cover_cols, rows=cover_rows)
+            if art is not None and art.plain:
+                if not self.is_running or gen != self._album_grid_gen:
+                    return
+                self.call_from_thread(self._update_album_card_cover, gen, idx, art)
+
+    def _update_album_card_kitty(
+        self,
+        gen: int,
+        idx: int,
+        gkey: tuple[str, int, int],
+        image_id: int,
+        payload: str,
+        cols: int,
+        rows: int,
+    ) -> None:
+        if gen != self._album_grid_gen or not self._in_album_grid():
+            return
+        art = self._apply_kitty_grid_cover(gkey, image_id, payload, cols, rows)
+        if art is None:
+            return
+        try:
+            self.query_one(f"#albcover-{idx}", Static).update(art)
+        except Exception:
+            pass
+
+    def _update_album_card_cover(self, gen: int, idx: int, art: Text) -> None:
+        if gen != self._album_grid_gen or not self._in_album_grid():
+            return
+        try:
+            self.query_one(f"#albcover-{idx}", Static).update(art)
+        except Exception:
+            pass
+
     def _render_albums(self, albums: list[Album], title: str | None = None) -> None:
+        for a in albums:
+            self._album_cache[a.albumhash] = a
+        if self.albums_view_mode == "grid" and self.current_view == "albums" and not self.subview_stack:
+            self._render_album_grid(albums, title)
+            return
+        self.query_one("#album-grid", VerticalScroll).remove_class("visible")
+        self.query_one("#content-table", DataTable).remove_class("hidden")
         self.query_one("#view-title", Static).update(title or f"Albums ({len(albums)})")
         table = self._reset_table(["#", "Album", "Artist", "Tracks", "Duration"])
         for i, a in enumerate(albums, start=1):
             table.add_row(str(i), a.title, a.artists, str(a.trackcount), fmt_time(a.duration))
             self.rows_meta.append(("album", a))
-        self._set_status(f"{len(albums)} albums  •  Enter/l: Open album  /: Search albums  s: Sort")
+        self._set_status(f"{len(albums)} albums  •  Enter/l: Open album  v: Cover grid  /: Search  s: Sort")
 
     def _render_artists(self, artists: list[Artist], title: str | None = None) -> None:
         self.query_one("#view-title", Static).update(title or f"Artists ({len(artists)})")
@@ -1849,6 +2890,7 @@ class SwingMusicApp(App):
         self.query_one("#view-title", Static).update(title or f"Playlists ({len(playlists)})")
         table = self._reset_table(["#", "Playlist", "Tracks", "Duration"])
         for i, p in enumerate(playlists, start=1):
+            self._playlist_names[p.id] = p.name
             table.add_row(str(i), p.name, str(p.count), fmt_time(p.duration))
             self.rows_meta.append(("playlist", p))
         self._set_status(f"{len(playlists)} playlists  •  Enter/l: Open playlist  /: Filter playlists")
@@ -1903,6 +2945,7 @@ class SwingMusicApp(App):
             self._load_current_view()
         elif kind == "playlist" and isinstance(obj, Playlist):
             self.last_search_query = ""
+            self._playlist_names[obj.id] = obj.name
             self.subview_stack.append(("playlist", obj.id))
             self._load_current_view()
         elif kind == "track" and isinstance(obj, Track):
@@ -2089,12 +3132,107 @@ class SwingMusicApp(App):
             elif event.key == "l":
                 event.stop()
                 nav.action_select_cursor()
-        elif table.has_focus:
+        elif self._in_album_grid():
+            cols = max(1, self._album_grid_cols)
+            count = len(self._album_grid_items)
             if event.key == "g":
                 event.stop()
                 if self._pending_key == "g":
                     self._pending_key = ""
+                    self._set_album_grid_index(0)
+                else:
+                    self._pending_key = "g"
+                    self._pending_key_time = now
+                return
+            self._pending_key = ""
+
+            if event.key in ("l", "right"):
+                event.stop()
+                if count > 0 and (self._album_grid_index + 1) < count:
+                    self._set_album_grid_index(self._album_grid_index + 1)
+            elif event.key in ("h", "left"):
+                event.stop()
+                if self._album_grid_index % cols == 0:
+                    nav.focus()
+                else:
+                    self._set_album_grid_index(self._album_grid_index - 1)
+            elif event.key in ("j", "down"):
+                event.stop()
+                if count > 0:
+                    self._set_album_grid_index(min(count - 1, self._album_grid_index + cols))
+            elif event.key in ("k", "up"):
+                event.stop()
+                if count > 0:
+                    self._set_album_grid_index(max(0, self._album_grid_index - cols))
+            elif event.key == "G":
+                event.stop()
+                if count > 0:
+                    self._set_album_grid_index(count - 1)
+            elif event.key in ("D", "ctrl+d"):
+                event.stop()
+                if count > 0:
+                    self._set_album_grid_index(min(count - 1, self._album_grid_index + cols * 2))
+            elif event.key in ("U", "ctrl+u"):
+                event.stop()
+                if count > 0:
+                    self._set_album_grid_index(max(0, self._album_grid_index - cols * 2))
+            elif event.key == "enter":
+                event.stop()
+                self._open_selected_album_grid()
+            elif event.key in ("ctrl+o", "backspace"):
+                event.stop()
+                nav.focus()
+            elif event.key == "escape" and self.last_search_query:
+                event.stop()
+                self.last_search_query = ""
+                search_bar.value = ""
+                self._load_current_view()
+        elif table.has_focus:
+            if self._bm_selected and self._bm_item is not None:
+                if event.key in ("j", "down"):
+                    event.stop()
+                    self._pending_key = ""
+                    self._set_bm_selected(False)
                     if table.row_count > 0:
+                        table.move_cursor(row=0, animate=False)
+                    return
+                if event.key in ("enter", "l"):
+                    event.stop()
+                    self._pending_key = ""
+                    self._activate_best_match()
+                    return
+                if event.key == "h":
+                    event.stop()
+                    self._pending_key = ""
+                    self._set_bm_selected(False)
+                    nav.focus()
+                    return
+                if event.key == "G":
+                    event.stop()
+                    self._pending_key = ""
+                    self._set_bm_selected(False)
+                    if table.row_count > 0:
+                        table.move_cursor(row=table.row_count - 1, animate=False)
+                    return
+                if event.key in ("a", "A", "d") and self._bm_kind == "track" and isinstance(self._bm_item, Track):
+                    event.stop()
+                    self._pending_key = ""
+                    if event.key == "a":
+                        self.player.enqueue(self._bm_item)
+                        self._set_status(f"Queued: {self._bm_item.title} — {self._bm_item.artists}")
+                    elif event.key == "A":
+                        self._open_playlist_picker(self._bm_item)
+                    elif event.key == "d":
+                        self._download_track_worker(self._bm_item)
+                    return
+
+            if event.key == "g":
+                event.stop()
+                if self._pending_key == "g":
+                    self._pending_key = ""
+                    if self._bm_item is not None and self.query_one("#best-match-header", Container).has_class("visible"):
+                        self._set_bm_selected(True)
+                    elif table.row_count > 0:
                         table.move_cursor(row=0, animate=False)
                 else:
                     self._pending_key = "g"
@@ -2105,9 +3243,18 @@ class SwingMusicApp(App):
             if event.key == "j":
                 event.stop()
                 table.action_cursor_down()
-            elif event.key == "k":
-                event.stop()
-                table.action_cursor_up()
+            elif event.key in ("k", "up"):
+                if (
+                    table.cursor_row == 0
+                    and self._bm_item is not None
+                    and self.query_one("#best-match-header", Container).has_class("visible")
+                ):
+                    event.stop()
+                    self._set_bm_selected(True)
+                    return
+                if event.key == "k":
+                    event.stop()
+                    table.action_cursor_up()
             elif event.key == "G":
                 event.stop()
                 if table.row_count > 0:
@@ -2337,6 +3484,186 @@ class SwingMusicApp(App):
             if kind == "track" and isinstance(obj, Track):
                 self.player.enqueue(obj)
                 self._set_status(f"Queued: {obj.title} — {obj.artists}")
+
+    def action_add_to_playlist(self) -> None:
+        t = self._target_track()
+        if t is None:
+            self._set_status("No track selected or playing")
+            return
+        self._open_playlist_picker(t)
+
+    def _pending_adds_path(self) -> Path:
+        return Path.home() / ".config" / "swingmusic-tui" / "pending_playlist_adds.json"
+
+    def _cached_playlists_path(self) -> Path:
+        return Path.home() / ".config" / "swingmusic-tui" / "cached_playlists.json"
+
+    def _load_pending_adds(self) -> list[dict[str, Any]]:
+        try:
+            p = self._pending_adds_path()
+            if p.is_file():
+                data = json.loads(p.read_text(encoding="utf-8"))
+                return data if isinstance(data, list) else []
+        except Exception:
+            pass
+        return []
+
+    def _save_pending_adds(self, items: list[dict[str, Any]]) -> None:
+        try:
+            p = self._pending_adds_path()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(items, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _save_cached_playlists(self, playlists: list[Playlist]) -> None:
+        try:
+            p = self._cached_playlists_path()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            raw = [{"id": pl.id, "name": pl.name, "count": pl.count} for pl in playlists]
+            p.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _load_cached_playlists(self) -> list[Playlist]:
+        try:
+            p = self._cached_playlists_path()
+            if p.is_file():
+                raw = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(raw, list):
+                    return [
+                        Playlist(id=str(d.get("id") or ""), name=str(d.get("name") or "Playlist"), count=int(d.get("count") or 0))
+                        for d in raw
+                        if isinstance(d, dict) and d.get("name")
+                    ]
+        except Exception:
+            pass
+        return []
+
+    def _queue_offline_playlist_add(self, track: Track, pid: str, name: str) -> None:
+        items = self._load_pending_adds()
+        key = (pid, name, track.trackhash)
+        if not any((it.get("pid"), it.get("name"), it.get("itemhash")) == key for it in items):
+            items.append({
+                "pid": pid,
+                "name": name,
+                "itemhash": track.trackhash,
+                "title": track.title,
+            })
+            self._save_pending_adds(items)
+        self.call_from_thread(
+            self._set_status,
+            f"Added offline to {name}: {track.title} (will sync when online)",
+        )
+
+    def _flush_pending_playlist_adds(self) -> None:
+        items = self._load_pending_adds()
+        if not items:
+            return
+        created_ids: dict[str, str] = {}
+        remaining: list[dict[str, Any]] = []
+        synced = 0
+        for it in items:
+            pid = str(it.get("pid") or "")
+            name = str(it.get("name") or "")
+            itemhash = str(it.get("itemhash") or "")
+            if not itemhash:
+                continue
+            try:
+                if pid == "__new__":
+                    if name in created_ids:
+                        pid = created_ids[name]
+                    else:
+                        created = self.api.create_playlist(name)
+                        if not created or not created.id:
+                            remaining.append(it)
+                            continue
+                        pid = created.id
+                        created_ids[name] = pid
+                ok, _err = self.api.add_to_playlist(pid, itemhash, itemtype="tracks")
+                if ok:
+                    synced += 1
+                else:
+                    remaining.append(it)
+            except Exception:
+                remaining.append(it)
+        self._save_pending_adds(remaining)
+        if synced:
+            self.call_from_thread(
+                self._set_status,
+                f"[{C.green}]Synced {synced} offline playlist change(s)![/]",
+            )
+
+    @work(thread=True)
+    def _open_playlist_picker(self, track: Track) -> None:
+        self.call_from_thread(self._set_status, "Loading playlists…")
+        playlists: list[Playlist] = []
+        if not self._offline_mode:
+            try:
+                playlists = self.api.get_playlists()
+                self._save_cached_playlists(playlists)
+            except Exception:
+                playlists = self._load_cached_playlists()
+        else:
+            playlists = self._load_cached_playlists()
+
+        def _show() -> None:
+            def _on_pick(choice: tuple[str, str] | None) -> None:
+                if not choice:
+                    self._set_status("Cancelled")
+                    return
+                pid, name = choice
+                self._add_to_playlist_worker(track, pid, name)
+
+            self.push_screen(PlaylistPickerModal(track.title, playlists), _on_pick)
+
+        self.call_from_thread(_show)
+
+    @work(thread=True)
+    def _add_to_playlist_worker(self, track: Track, pid: str, name: str) -> None:
+        if self._offline_mode:
+            self._queue_offline_playlist_add(track, pid, name)
+            return
+        try:
+            if pid == "__new__":
+                created = self.api.create_playlist(name)
+                if not created or not created.id:
+                    self._queue_offline_playlist_add(track, pid, name)
+                    return
+                pid = created.id
+                name = created.name
+            ok, err = self.api.add_to_playlist(pid, track.trackhash, itemtype="tracks")
+            if ok:
+                self.call_from_thread(self._set_status, f"Added to {name}: {track.title}")
+                if self.subview_stack and self.subview_stack[-1] == ("playlist", pid):
+                    self.call_from_thread(self._load_current_view)
+            else:
+                self.call_from_thread(self._set_status, f"[{C.pink}]Failed to add to {name}: {err}[/]")
+        except Exception:
+            self._queue_offline_playlist_add(track, pid, name)
+
+    def action_download_selected(self) -> None:
+        t = self._target_track()
+        if t is None:
+            self._set_status("No track selected or playing")
+            return
+        self._download_track_worker(t)
+
+    @work(thread=True)
+    def _download_track_worker(self, track: Track) -> None:
+        existing = resolve_local_path(track.filepath, self.cfg.local_music_dir)
+        if existing is not None:
+            self.call_from_thread(self._set_status, f"[{C.green}]✓[/] Already downloaded: {existing}")
+            return
+        self.call_from_thread(self._set_status, f"Downloading: {track.title}…")
+        try:
+            status, path = self.api.download_track(track, self.cfg.local_music_dir, quality=self.cfg.quality)
+            if status == "exists":
+                self.call_from_thread(self._set_status, f"[{C.green}]✓[/] Already downloaded: {path}")
+            else:
+                self.call_from_thread(self._set_status, f"[{C.green}]↓[/] Downloaded: {path}")
+        except Exception as exc:
+            self.call_from_thread(self._set_status, f"[{C.pink}]Download failed: {exc}[/]")
 
     def action_favorite_selected(self) -> None:
         table = self.query_one("#content-table", DataTable)
