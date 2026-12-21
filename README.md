@@ -124,7 +124,7 @@ sections has a `url`):
 ```json
 {
   "navidrome": {
-    "url": "http://100.100.33.5:4533",
+    "url": "http://music.example.com:4533",
     "username": "navidrome",
     "password": "your-password"
   }

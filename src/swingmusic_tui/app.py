@@ -180,7 +180,7 @@ class LoginModal(ModalScreen[tuple[str, str, str] | None]):
         with Vertical(id="login-box"):
             yield Static("♫  Connect to Swing Music", id="login-title")
             yield Label("Server URL(s) — comma-separated for failover", classes="login-label")
-            yield Input(value=self._server_url, placeholder="http://192.168.2.5:4534, http://100.100.33.5:4534", id="server-input")
+            yield Input(value=self._server_url, placeholder="http://192.0.2.10:4534, http://music.example.com:4534", id="server-input")
             yield Label("Username", classes="login-label")
             yield Input(value=self._username, placeholder="admin", id="user-input")
             yield Label("Password", classes="login-label")
