@@ -1948,12 +1948,14 @@ class SwingMusicApp(App):
             return
         table = self.query_one("#content-table", DataTable)
         try:
-            if 0 <= self._list_marker_row < len(self.rows_meta):
-                number = self._row_numbers.get(self._list_marker_row)
-                if number is not None:
-                    table.update_cell_at(Coordinate(self._list_marker_row, 0), number)
-            if new_row >= 0:
-                table.update_cell_at(Coordinate(new_row, 0), Text("▶", style=f"bold {C.green}"))
+            for row, (kind, _obj) in enumerate(self.rows_meta):
+                if kind == "track":
+                    number = self._row_numbers.get(row)
+                    if number is not None:
+                        table.update_cell_at(
+                            Coordinate(row, 0),
+                            Text("▶", style=f"bold {C.green}") if row == new_row else number,
+                        )
         except Exception:
             return
         self._list_marker_row = new_row
@@ -2907,11 +2909,18 @@ class SwingMusicApp(App):
         self.current_tracks = list(self.player.queue)
         self.playback_context = list(self.player.queue)
         self._queue_marker_index = self.player.index
+        self._row_numbers = {}
+        self._list_marker_row = -1
         display = self.player.queue_display()
         for pos, (qidx, t) in enumerate(display, start=1):
             if ql and ql not in t.title.lower() and ql not in t.artists.lower() and ql not in t.album.lower():
                 continue
-            marker = "▶" if qidx == self.player.index else str(pos)
+            row_idx = len(self.rows_meta)
+            self._row_numbers[row_idx] = str(pos)
+            is_cur = qidx == self.player.index
+            if is_cur:
+                self._list_marker_row = row_idx
+            marker = Text("▶", style=f"bold {C.green}") if is_cur else str(pos)
             fav = "♥" if t.is_favorite else ""
             table.add_row(marker, t.title, t.artists, fmt_time(t.duration), fav)
             self.rows_meta.append(("track", t))
