@@ -3025,6 +3025,38 @@ class SwingMusicApp(App):
                 self.query_one("#content-table", DataTable).focus()
             return
 
+        # Support Vim-style :q / :wq / :q! / :wq! / :x to quit cleanly
+        vim_cmd = getattr(self, "_vim_cmd", "")
+        if vim_cmd:
+            event.stop()
+            if event.key == "escape":
+                self._vim_cmd = ""
+                self._set_status("")
+                return
+            if event.key == "backspace":
+                self._vim_cmd = vim_cmd[:-1]
+                self._set_status(self._vim_cmd)
+                return
+            if event.key == "enter":
+                cmd = vim_cmd.strip().lower()
+                self._vim_cmd = ""
+                if cmd in (":q", ":q!", ":wq", ":wq!", ":x", ":quit", ":exit"):
+                    self.action_quit_app()
+                else:
+                    self._set_status(f"Unknown command: {cmd}")
+                return
+            ch = event.character or ""
+            if ch and ch.isprintable():
+                self._vim_cmd = vim_cmd + ch
+                self._set_status(self._vim_cmd)
+            return
+        if event.character == ":" and len(self.screen_stack) == 1:
+            event.stop()
+            self._pending_key = ""
+            self._vim_cmd = ":"
+            self._set_status(":")
+            return
+
         if event.key in ("c", "ctrl+shift+c") and len(self.screen_stack) == 1:
             event.stop()
             self._pending_key = ""
