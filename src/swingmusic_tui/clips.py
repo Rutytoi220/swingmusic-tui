@@ -204,7 +204,7 @@ def resolve_stream(url: str) -> str:
     cmd = _ytdlp() + [
         "--no-playlist",
         "-f",
-        "bv*[height<=480][ext=mp4]/bv*[height<=480]/b[height<=480]",
+        "bv*[protocol*=m3u8][height<=480]/bv*[protocol*=m3u8]/bv*[height<=480][ext=mp4]/bv*[height<=480]/b[height<=480]",
         "-g",
         url,
     ]
