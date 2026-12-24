@@ -343,9 +343,26 @@ def score_result(
 
     if "slowed" in t or "reverb" in t or "nightcore" in t or "8d" in t:
         score -= 3.0
+    title_l = title.lower()
+    for word, penalty in (
+        ("amv", -6.0),
+        ("gmv", -6.0),
+        ("mmv", -6.0),
+        ("anime", -5.0),
+        ("fan video", -4.0),
+        ("fan-made", -4.0),
+        ("fanmade", -4.0),
+        ("tribute", -3.0),
+    ):
+        if re.search(rf"\b{re.escape(word)}\b", t) and word not in title_l:
+            score += penalty
+    if artists:
+        primary_artist = artists.split(",")[0].strip().lower()
+        if primary_artist and primary_artist in ch and "topic" not in ch:
+            score += 1.5
     if "cover" in t and artists and artists.split(",")[0].strip().lower() not in ch:
         score -= 2.0  # someone else's cover version
-    if "live" in t and "live" not in title.lower():
+    if "live" in t and "live" not in title_l:
         score -= 2.0
 
     # Length is a strong signal: official audio and MVs match the track length,
