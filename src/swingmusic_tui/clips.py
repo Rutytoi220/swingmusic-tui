@@ -128,8 +128,10 @@ def clean_query(text: str) -> str:
 
 
 def _ytdlp() -> list[str]:
-    """Base yt-dlp command, using cookies.txt when the user provided one."""
+    """Base yt-dlp command, using deno (when available) and cookies.txt."""
     args = ["yt-dlp", "--no-warnings"]
+    if shutil.which("deno"):
+        args += ["--js-runtimes", "deno"]
     if COOKIES_FILE.exists():
         args += ["--cookies", str(COOKIES_FILE)]
     return args
@@ -175,7 +177,7 @@ def search(query: str, limit: int = 6) -> list[ClipResult]:
 
 _STREAM_CACHE: dict[str, tuple[str, float]] = {}
 _STREAM_LOCK = threading.Lock()
-STREAM_TTL = 300.0  # short enough that an expired/rejected URL is renewed
+STREAM_TTL = 90.0  # short enough that paused/resumed URLs are refreshed before 403
 
 
 def forget_stream(url: str) -> None:
