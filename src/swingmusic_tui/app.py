@@ -1602,7 +1602,7 @@ class SwingMusicApp(App):
         if t is not None and self.player.is_playing and not self.player.is_paused:
             dur = float(self.player.duration or t.duration or 0.0)
             pos = float(self.player.position or 0.0)
-            skey = f"{t.trackhash or t.title}:{self.player.queue_index}"
+            skey = f"{t.trackhash or t.title}:{self.player.index}"
             if self.cfg.scrobblers and dur >= 30.0 and skey != self._scrobbled_key and pos >= min(240.0, dur * 0.5):
                 self._scrobbled_key = skey
                 artists = [a.strip() for a in (t.artists or "").split(",") if a.strip()] or ["Unknown Artist"]
