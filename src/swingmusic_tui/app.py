@@ -2598,6 +2598,9 @@ class SwingMusicApp(App):
         self._load_current_view()
 
     def _render_album_header(self, album: Album, tracks: list[Track], offline: bool = False) -> None:
+        self._album_grid_gen += 1
+        self.query_one("#album-grid", VerticalScroll).remove_class("visible")
+        self.query_one("#content-table", DataTable).remove_class("hidden")
         header = self.query_one("#album-header", Container)
         header.add_class("visible")
         cover = self.query_one("#album-detail-cover", Static)
@@ -2673,6 +2676,8 @@ class SwingMusicApp(App):
         return s if len(s) <= width else s[: width - 1] + "…"
 
     def _render_album_grid(self, albums: list[Album], title: str | None = None, force_width: int = 0) -> None:
+        if not self._in_album_grid():
+            return
         self._album_grid_gen += 1
         gen = self._album_grid_gen
         self._album_grid_items = list(albums)
