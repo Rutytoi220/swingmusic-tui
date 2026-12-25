@@ -8,6 +8,8 @@ from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
+from swingmusic_tui.scrobble import ScrobblerConfig
+
 CONFIG_DIR = Path.home() / ".config" / "swingmusic-tui"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 SESSION_FILE = CONFIG_DIR / "session.json"
@@ -49,6 +51,12 @@ def _coerce_section(name: str, value: Any) -> Any:
             return SubsonicConfig(**{k: v for k, v in value.items() if k in SubsonicConfig.__dataclass_fields__})
         if name == "navidrome":
             return NavidromeConfig(**{k: v for k, v in value.items() if k in NavidromeConfig.__dataclass_fields__})
+    if isinstance(value, list) and name == "scrobblers":
+        out: list[ScrobblerConfig] = []
+        for item in value:
+            if isinstance(item, dict):
+                out.append(ScrobblerConfig(**{k: v for k, v in item.items() if k in ScrobblerConfig.__dataclass_fields__}))
+        return out
     return value
 
 
@@ -82,6 +90,7 @@ class AppConfig:
     theme: str = "midnight"  # midnight, nord, gruvbox, catppuccin
     subsonic: SubsonicConfig | None = None
     navidrome: NavidromeConfig | None = None
+    scrobblers: list[ScrobblerConfig] = field(default_factory=list)
 
     def effective_server_urls(self) -> list[str]:
         urls: list[str] = []
@@ -101,7 +110,7 @@ class AppConfig:
             if CONFIG_FILE.exists():
                 raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
                 valid = {k: v for k, v in raw.items() if k in cls.__dataclass_fields__}
-                for key in ("subsonic", "navidrome"):
+                for key in ("subsonic", "navidrome", "scrobblers"):
                     if key in valid:
                         valid[key] = _coerce_section(key, valid[key])
                 return cls(**valid)
@@ -117,6 +126,9 @@ class AppConfig:
             if f.name in ("subsonic", "navidrome"):
                 if v is not None:
                     payload[f.name] = asdict(v)
+            elif f.name == "scrobblers":
+                if v:
+                    payload[f.name] = [asdict(s) for s in v]
             else:
                 payload[f.name] = v
         CONFIG_FILE.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")

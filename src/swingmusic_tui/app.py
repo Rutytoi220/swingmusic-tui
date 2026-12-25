@@ -50,6 +50,7 @@ from .graphics import (
 )
 from .mpris import MPRISService
 from .player import AudioPlayer
+from . import scrobble as scrobble_mod
 from .subsonic import NavidromeBridge, SubsonicClient
 
 
@@ -1454,6 +1455,8 @@ class SwingMusicApp(App):
         self._bm_item: Artist | Album | Track | None = None
         self._bm_selected: bool = False
         self._offline_mode: bool = False
+        self._scrobbled_key: str = ""
+        self._sync_in_progress: bool = False
         self._local_tracks_cache: list[Track] | None = None
         self.albums_view_mode: str = "grid"
         self._album_grid_items: list[Album] = []
@@ -1534,6 +1537,7 @@ class SwingMusicApp(App):
         table.focus()
         self.player.restore_saved_session()
         self.set_interval(0.5, self._refresh_player_bar)
+        self.set_interval(60.0, self._auto_sync_tick)
         self._refresh_player_bar()
 
         if not self.cfg.server_url or not self.cfg.access_token:
@@ -1595,6 +1599,23 @@ class SwingMusicApp(App):
 
     def _refresh_player_bar(self) -> None:
         t = self.player.current_track
+        if t is not None and self.player.is_playing and not self.player.is_paused:
+            dur = float(self.player.duration or t.duration or 0.0)
+            pos = float(self.player.position or 0.0)
+            skey = f"{t.trackhash or t.title}:{self.player.queue_index}"
+            if self.cfg.scrobblers and dur >= 30.0 and skey != self._scrobbled_key and pos >= min(240.0, dur * 0.5):
+                self._scrobbled_key = skey
+                artists = [a.strip() for a in (t.artists or "").split(",") if a.strip()] or ["Unknown Artist"]
+                scrobble_mod.queue_scrobble(
+                    title=t.title,
+                    artists=artists,
+                    album=t.album or "",
+                    duration=dur,
+                )
+                if not self._offline_mode:
+                    self._flush_scrobbles_worker()
+        elif t is None:
+            self._scrobbled_key = ""
         left = self.query_one("#now-playing-left", Static)
         center = self.query_one("#now-playing-center", Static)
         right = self.query_one("#now-playing-right", Static)
@@ -1831,6 +1852,8 @@ class SwingMusicApp(App):
                 f"[{C.green}]●[/] {info}\n[dim]{active_url.replace('http://', '').replace('https://', '')}[/]",
             )
             self._flush_pending_playlist_adds()
+            if self.cfg.scrobblers:
+                scrobble_mod.flush_pending(self.cfg.scrobblers)
             self.call_from_thread(self._load_current_view)
         elif info in ("HTTP 401", "HTTP 403"):
             self.call_from_thread(self._open_login_with_error, f"Session expired ({info})")
@@ -1842,6 +1865,49 @@ class SwingMusicApp(App):
                 f"[{C.yellow}]●[/] Offline\n[dim]{self.cfg.local_music_dir}[/]",
             )
             self.call_from_thread(self._load_current_view)
+
+    @work(thread=True)
+    def _flush_scrobbles_worker(self) -> None:
+        if not self.cfg.scrobblers:
+            return
+        sent = scrobble_mod.flush_pending(self.cfg.scrobblers)
+        if sent > 0:
+            self.call_from_thread(self._set_status, f"Scrobbled {sent} track{'s' if sent != 1 else ''}")
+
+    @work(thread=True)
+    def _auto_sync_tick(self) -> None:
+        """Periodically refresh online/offline state and flush queued adds & scrobbles."""
+        if self._sync_in_progress or not self.cfg.access_token:
+            return
+        urls = self.cfg.effective_server_urls()
+        if not urls:
+            return
+        self._sync_in_progress = True
+        try:
+            was_offline = self._offline_mode
+            ok, active_url, info = self.api.check_auth_multi(urls, timeout=3.0)
+            if ok:
+                self._offline_mode = False
+                if active_url != self.cfg.server_url:
+                    self.cfg.server_url = active_url
+                    self.cfg.save()
+                self.call_from_thread(
+                    self.query_one("#server-badge", Static).update,
+                    f"[{C.green}]●[/] {info}\n[dim]{active_url.replace('http://', '').replace('https://', '')}[/]",
+                )
+                self._flush_pending_playlist_adds()
+                if self.cfg.scrobblers:
+                    scrobble_mod.flush_pending(self.cfg.scrobblers)
+                if was_offline:
+                    self.call_from_thread(self._load_current_view)
+            elif info not in ("HTTP 401", "HTTP 403"):
+                self._offline_mode = True
+                self.call_from_thread(
+                    self.query_one("#server-badge", Static).update,
+                    f"[{C.yellow}]●[/] Offline\n[dim]{self.cfg.local_music_dir}[/]",
+                )
+        finally:
+            self._sync_in_progress = False
 
     def _open_login_with_error(self, msg: str) -> None:
         joined = ", ".join(self.cfg.effective_server_urls()) or self.cfg.server_url
@@ -2557,6 +2623,13 @@ class SwingMusicApp(App):
                 self.last_search_query = ""
                 self._load_current_view()
             return
+        cur = widget
+        while cur is not None:
+            if getattr(cur, "id", None) == "best-match-header":
+                if self._bm_item is not None:
+                    self._activate_best_match()
+                return
+            cur = getattr(cur, "parent", None)
         if self._in_album_grid():
             cur = widget
             while cur is not None:
@@ -2998,6 +3071,14 @@ class SwingMusicApp(App):
         return False
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        if self._in_album_grid():
+            event.stop()
+            self._open_selected_album_grid()
+            return
+        if self._bm_selected and self._bm_item is not None:
+            event.stop()
+            self._activate_best_match()
+            return
         self._activate_row()
 
     def _move_table_by(self, table: DataTable, delta: int) -> None:
@@ -3713,17 +3794,37 @@ class SwingMusicApp(App):
 
     def action_favorite_selected(self) -> None:
         table = self.query_one("#content-table", DataTable)
-        if 0 <= table.cursor_row < len(self.rows_meta):
-            kind, obj = self.rows_meta[table.cursor_row]
+        row = table.cursor_row
+        if 0 <= row < len(self.rows_meta):
+            kind, obj = self.rows_meta[row]
             if kind == "track" and isinstance(obj, Track):
-                self._toggle_fav_worker(obj)
+                self._toggle_fav_worker(obj, row)
 
     @work(thread=True)
-    def _toggle_fav_worker(self, track: Track) -> None:
+    def _toggle_fav_worker(self, track: Track, row: int) -> None:
         if self.api.toggle_favorite(track):
             state = "Added to" if track.is_favorite else "Removed from"
             self.call_from_thread(self._set_status, f"{state} Favorites: {track.title}")
-            self.call_from_thread(self._load_current_view)
+            self.call_from_thread(self._apply_favorite_ui, track, row)
+
+    def _apply_favorite_ui(self, track: Track, row: int) -> None:
+        """Update favorite badge in-place to preserve cursor row (no jump to '..')."""
+        if self.current_view == "favorites" and not self.subview_stack:
+            self._load_current_view()
+            table = self.query_one("#content-table", DataTable)
+            if table.row_count > 0:
+                target = max(0, min(row, table.row_count - 1))
+                self.call_after_refresh(lambda: table.move_cursor(row=target, animate=False))
+            return
+        table = self.query_one("#content-table", DataTable)
+        if 0 <= row < table.row_count and len(table.columns) > 0:
+            last_col = len(table.columns) - 1
+            try:
+                table.update_cell_at(Coordinate(row, last_col), self._track_badges(track))
+            except Exception:
+                pass
+            if 0 <= row < table.row_count:
+                table.move_cursor(row=row, animate=False)
 
     def _maybe_auto_push(self) -> None:
         """Push the queue to the Subsonic server when the active track changes."""
