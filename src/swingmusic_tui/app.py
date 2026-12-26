@@ -1457,6 +1457,7 @@ class SwingMusicApp(App):
         self._offline_mode: bool = False
         self._scrobbled_key: str = ""
         self._sync_in_progress: bool = False
+        self._last_nav_activate: float = 0.0
         self._local_tracks_cache: list[Track] | None = None
         self.albums_view_mode: str = "grid"
         self._album_grid_items: list[Album] = []
@@ -2397,6 +2398,7 @@ class SwingMusicApp(App):
         kind, obj = self._bm_kind, self._bm_item
         if obj is None:
             return
+        self._last_nav_activate = time.monotonic()
         self._set_bm_selected(False)
         if kind == "artist" and isinstance(obj, Artist):
             self.last_search_query = ""
@@ -2864,6 +2866,7 @@ class SwingMusicApp(App):
         idx = max(0, min(len(self._album_grid_items) - 1, self._album_grid_index))
         alb = self._album_grid_items[idx]
         if alb.albumhash:
+            self._last_nav_activate = time.monotonic()
             self._album_cache[alb.albumhash] = alb
             self.subview_stack.append(("album", alb.albumhash))
             self.last_search_query = ""
@@ -3071,12 +3074,18 @@ class SwingMusicApp(App):
         return False
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        if (time.monotonic() - self._last_nav_activate) < 0.45:
+            event.stop()
+            event.prevent_default()
+            return
         if self._in_album_grid():
             event.stop()
+            event.prevent_default()
             self._open_selected_album_grid()
             return
         if self._bm_selected and self._bm_item is not None:
             event.stop()
+            event.prevent_default()
             self._activate_best_match()
             return
         self._activate_row()
@@ -3325,6 +3334,7 @@ class SwingMusicApp(App):
                     return
                 if event.key in ("enter", "l"):
                     event.stop()
+                    event.prevent_default()
                     self._pending_key = ""
                     self._activate_best_match()
                     return
