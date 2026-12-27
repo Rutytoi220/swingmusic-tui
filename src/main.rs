@@ -126,6 +126,7 @@ struct App {
     rows: Vec<RowItem>,
     albums_grid_mode: bool,
     album_grid_idx: usize,
+    album_grid_scroll: usize,
     album_grid_cols: usize,
     saved_cursors: HashMap<String, usize>,
     sort_modes: HashMap<String, String>,
@@ -223,6 +224,7 @@ impl App {
             rows,
             albums_grid_mode: true,
             album_grid_idx: 0,
+            album_grid_scroll: 0,
             album_grid_cols: 3,
             saved_cursors: HashMap::new(),
             sort_modes: HashMap::new(),
@@ -2484,7 +2486,12 @@ Playback & Library
         let card_h = cover_h + 4; // border(2) + cover + title(1) + artist(1)
         let vis_rows = (area.height / card_h).max(1) as usize;
         let cur_row = self.album_grid_idx / cols;
-        let start_row = cur_row.saturating_sub(vis_rows.saturating_sub(1));
+        if cur_row < self.album_grid_scroll {
+            self.album_grid_scroll = cur_row;
+        } else if cur_row >= self.album_grid_scroll + vis_rows {
+            self.album_grid_scroll = cur_row.saturating_sub(vis_rows.saturating_sub(1));
+        }
+        let start_row = self.album_grid_scroll;
 
         let albums: Vec<Album> = self
             .rows
