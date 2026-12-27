@@ -360,22 +360,21 @@ impl ApiClient {
         if self.base_url.is_empty() || image_name.is_empty() {
             return None;
         }
-        let url = format!("{}/img/thumbnail/{image_name}", self.base_url);
         let auth = format!("Bearer {}", self.token);
-        let resp = self
-            .agent(6)
-            .get(&url)
-            .set("Authorization", &auth)
-            .call()
-            .ok()?;
-        let mut bytes = Vec::new();
-        use std::io::Read;
-        resp.into_reader().read_to_end(&mut bytes).ok()?;
-        if bytes.is_empty() {
-            None
-        } else {
-            Some(bytes)
+        for ep in [
+            format!("/img/thumbnail/{image_name}"),
+            format!("/img/thumbnail/medium/{image_name}"),
+        ] {
+            let url = format!("{}{ep}", self.base_url);
+            if let Ok(resp) = self.agent(6).get(&url).set("Authorization", &auth).call() {
+                let mut bytes = Vec::new();
+                use std::io::Read;
+                if resp.into_reader().read_to_end(&mut bytes).is_ok() && !bytes.is_empty() {
+                    return Some(bytes);
+                }
+            }
         }
+        None
     }
 
     pub fn download_track(&self, track: &Track, local_music_dir: &str) -> Result<String, String> {

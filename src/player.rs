@@ -127,6 +127,14 @@ impl MpvPlayer {
         }
     }
 
+    pub fn jump_to(&mut self, idx: usize, api: &ApiClient) {
+        if self.queue.is_empty() {
+            return;
+        }
+        self.index = idx.min(self.queue.len() - 1);
+        self.play_current(api, 0.0);
+    }
+
     pub fn play_queue(&mut self, tracks: Vec<Track>, start_idx: usize, api: &ApiClient) {
         if tracks.is_empty() {
             return;

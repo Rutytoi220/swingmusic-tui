@@ -1007,6 +1007,7 @@ Playback & Library
   z / r              Shuffle / Repeat
   f                  Toggle Favorite (keeps cursor)
   a / A              Enqueue / Add to Playlist (offline-safe)
+  J / K (in Queue)   Move track down / up in Queue
   d                  Download track (or remove in Queue)
   c / C / U          Toggle inline clip / Pick clip / Paste URL
   ,/.  {/}           Clip sync offset ±1s / ±10s (saved)
@@ -1116,22 +1117,26 @@ Playback & Library
                 self.go_back();
             }
             RowItem::Track(t) => {
-                let tracks: Vec<Track> = self
-                    .rows
-                    .iter()
-                    .filter_map(|r| if let RowItem::Track(tr) = r { Some(tr.clone()) } else { None })
-                    .collect();
-                let start = tracks
-                    .iter()
-                    .position(|x| x.trackhash == t.trackhash)
-                    .unwrap_or(0);
                 let t_clone = t.clone();
-                self.player.play_queue(tracks, start, &self.api);
                 if self.view == "queue" {
-                    self.render_queue();
+                    // Clicking inside Queue jumps to that track WITHOUT reshuffling!
+                    self.player.jump_to(idx, &self.api);
+                    self.ensure_cover(&t_clone);
+                    self.status_msg = format!("Playing: {} — {}", t_clone.title, t_clone.artists);
+                } else {
+                    let tracks: Vec<Track> = self
+                        .rows
+                        .iter()
+                        .filter_map(|r| if let RowItem::Track(tr) = r { Some(tr.clone()) } else { None })
+                        .collect();
+                    let start = tracks
+                        .iter()
+                        .position(|x| x.trackhash == t.trackhash)
+                        .unwrap_or(0);
+                    self.player.play_queue(tracks, start, &self.api);
+                    self.ensure_cover(&t_clone);
+                    self.status_msg = format!("Playing: {} — {}", t_clone.title, t_clone.artists);
                 }
-                self.ensure_cover(&t_clone);
-                self.status_msg = format!("Playing: {} — {}", t_clone.title, t_clone.artists);
             }
             RowItem::Album(alb) => {
                 self.saved_cursors.insert("albums".to_string(), idx);
@@ -1809,16 +1814,50 @@ Playback & Library
             }
             KeyCode::Backspace => self.go_back(),
             KeyCode::Char('o') if mods.contains(KeyModifiers::CONTROL) => self.go_back(),
+            KeyCode::Char('J') if self.view == "queue" && !self.focus_sidebar => {
+                if let Some(idx) = self.table_state.selected() {
+                    if idx + 1 < self.player.queue.len() {
+                        self.player.queue.swap(idx, idx + 1);
+                        if self.player.index == idx {
+                            self.player.index = idx + 1;
+                        } else if self.player.index == idx + 1 {
+                            self.player.index = idx;
+                        }
+                        self.player.persist();
+                        self.rows = self.player.queue.iter().cloned().map(RowItem::Track).collect();
+                        self.table_state.select(Some(idx + 1));
+                    }
+                }
+            }
+            KeyCode::Char('K') if self.view == "queue" && !self.focus_sidebar => {
+                if let Some(idx) = self.table_state.selected() {
+                    if idx > 0 && idx < self.player.queue.len() {
+                        self.player.queue.swap(idx, idx - 1);
+                        if self.player.index == idx {
+                            self.player.index = idx - 1;
+                        } else if self.player.index == idx - 1 {
+                            self.player.index = idx;
+                        }
+                        self.player.persist();
+                        self.rows = self.player.queue.iter().cloned().map(RowItem::Track).collect();
+                        self.table_state.select(Some(idx - 1));
+                    }
+                }
+            }
             KeyCode::Char('d') if !mods.contains(KeyModifiers::CONTROL) => {
                 if self.view == "queue" {
                     if let Some(idx) = self.table_state.selected() {
                         if idx < self.player.queue.len() {
                             let removed = self.player.queue.remove(idx);
-                            if self.player.index >= self.player.queue.len() && !self.player.queue.is_empty() {
+                            if idx < self.player.index {
+                                self.player.index = self.player.index.saturating_sub(1);
+                            } else if self.player.index >= self.player.queue.len() && !self.player.queue.is_empty() {
                                 self.player.index = self.player.queue.len() - 1;
                             }
                             self.player.persist();
-                            self.render_queue();
+                            self.rows = self.player.queue.iter().cloned().map(RowItem::Track).collect();
+                            let next_sel = idx.min(self.rows.len().saturating_sub(1));
+                            self.table_state.select(if self.rows.is_empty() { None } else { Some(next_sel) });
                             self.status_msg = format!("Removed from queue: {}", removed.title);
                         }
                     }
@@ -2542,6 +2581,9 @@ Playback & Library
 
         let cur = self.player.current_track().cloned();
         if let Some(ref track) = cur {
+            if !self.cover_cache.contains_key(&track.albumhash) {
+                self.ensure_cover(track);
+            }
             let max_w = chunks[1].width.saturating_sub(2);
             let box_w = if self.clip_on && self.clip_frame.is_some() {
                 ((chunks[1].height as f32 * 2.0 * 16.0 / 9.0) as u16).min(max_w)
