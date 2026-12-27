@@ -114,18 +114,44 @@ impl ApiClient {
     }
 
     pub fn get_recently_added(&self) -> Result<Vec<Track>, String> {
-        let v = self.get_json("/nothome/recents/added?limit=80", 8)?;
+        if let Ok(v) = self.get_json("/nothome/recents/added?limit=80", 8) {
+            let arr = v
+                .get("items")
+                .or_else(|| v.get("tracks"))
+                .and_then(|x| x.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let tracks: Vec<Track> = arr
+                .iter()
+                .filter_map(|it| it.get("item").or(Some(it)))
+                .map(|t| parse_track(t, false))
+                .filter(|t| !t.title.is_empty())
+                .collect();
+            if !tracks.is_empty() {
+                return Ok(tracks);
+            }
+        }
+        // Fallback: POST /folder ($home) sorted by newest last_mod (matches Python api.py!)
+        let v = self.post_json(
+            "/folder",
+            serde_json::json!({
+                "folder": "$home",
+                "start": 0,
+                "limit": 80,
+                "tracks_only": false,
+                "sorttracksby": "last_mod",
+                "tracksort_reverse": true,
+                "sortfoldersby": "lastmod",
+                "foldersort_reverse": true,
+            }),
+            8,
+        )?;
         let arr = v
-            .get("items")
+            .get("tracks")
             .and_then(|x| x.as_array())
             .cloned()
             .unwrap_or_default();
-        Ok(arr
-            .iter()
-            .filter_map(|it| it.get("item").or(Some(it)))
-            .map(|t| parse_track(t, false))
-            .filter(|t| !t.title.is_empty())
-            .collect())
+        Ok(arr.iter().map(|t| parse_track(t, false)).collect())
     }
 
     pub fn get_albums(&self) -> Result<Vec<Album>, String> {
