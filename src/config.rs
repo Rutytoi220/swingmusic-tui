@@ -66,6 +66,20 @@ fn default_theme() -> String {
     "midnight".to_string()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SubsonicConfig {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub token: String,
+    #[serde(default)]
+    pub salt: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
@@ -93,6 +107,10 @@ pub struct AppConfig {
     #[serde(default = "default_theme")]
     pub theme: String,
     #[serde(default)]
+    pub subsonic: Option<SubsonicConfig>,
+    #[serde(default)]
+    pub navidrome: Option<SubsonicConfig>,
+    #[serde(default)]
     pub scrobblers: Vec<ScrobblerConfig>,
 }
 
@@ -111,6 +129,8 @@ impl Default for AppConfig {
             repeat: default_repeat(),
             quality: "original".to_string(),
             theme: default_theme(),
+            subsonic: None,
+            navidrome: None,
             scrobblers: Vec::new(),
         }
     }
@@ -339,4 +359,83 @@ pub fn resolve_local_path(filepath: &str, local_music_dir: &str) -> Option<PathB
         }
     }
     None
+}
+
+pub fn scan_local_tracks(local_music_dir: &str) -> Vec<Track> {
+    let base = expand_tilde(local_music_dir);
+    if !base.is_dir() {
+        return Vec::new();
+    }
+    let exts = ["mp3", "flac", "m4a", "ogg", "opus", "wav", "aac", "wma"];
+    let mut out = Vec::new();
+    let mut stack = vec![base.clone()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut subdirs = Vec::new();
+        let mut files = Vec::new();
+        for e in entries.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                continue;
+            }
+            if p.is_dir() {
+                subdirs.push(p);
+            } else if p.is_file() {
+                let ext = p
+                    .extension()
+                    .and_then(|x| x.to_str())
+                    .map(|s| s.to_lowercase())
+                    .unwrap_or_default();
+                if exts.contains(&ext.as_str()) {
+                    files.push(p);
+                }
+            }
+        }
+        subdirs.sort();
+        files.sort();
+        let dir_name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let (dir_artist, dir_album) = if let Some((a, b)) = dir_name.split_once(" - ") {
+            (a.trim().to_string(), b.trim().to_string())
+        } else {
+            (String::new(), dir_name)
+        };
+        for p in files {
+            let stem = p
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let (artist, title) = if dir_artist.is_empty() {
+                if let Some((a, b)) = stem.split_once(" - ") {
+                    (a.trim().to_string(), b.trim().to_string())
+                } else {
+                    ("Unknown Artist".to_string(), stem)
+                }
+            } else {
+                (dir_artist.clone(), stem)
+            };
+            let last_mod = fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0);
+            out.push(Track {
+                trackhash: format!("local:{}", p.to_string_lossy()),
+                title,
+                filepath: p.to_string_lossy().to_string(),
+                artists: artist,
+                album: dir_album.clone(),
+                last_mod,
+                ..Default::default()
+            });
+        }
+        stack.extend(subdirs);
+    }
+    out
 }

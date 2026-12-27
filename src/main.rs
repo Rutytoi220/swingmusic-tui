@@ -4,12 +4,13 @@ mod config;
 mod offline_pl;
 mod player;
 mod scrobble;
+mod subsonic;
 mod theme;
 
-use api::{ApiClient, ArtistPage};
+use api::{ApiClient, ArtistPage, TopSearchResult};
 use config::{
-    load_library_cache, load_session, resolve_local_path, save_library_cache, Album, AppConfig,
-    Artist, LibraryCache, Playlist, Track,
+    load_library_cache, load_session, resolve_local_path, save_library_cache, scan_local_tracks,
+    Album, AppConfig, Artist, LibraryCache, Playlist, Track,
 };
 use theme::{get_theme, next_theme, Theme};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -88,11 +89,15 @@ enum BgMsg {
     Playlists(Vec<Playlist>),
     PlaylistTracks { id: String, name: String, tracks: Vec<Track> },
     Search { query: String, tracks: Vec<Track> },
+    SearchTop { query: String, res: TopSearchResult },
     FavToggled { trackhash: String, is_fav: bool },
     Cover { key: String, bytes: Vec<u8> },
-    Lyrics { title: String, text: String },
+    Lyrics { title: String, synced: bool, lines: Vec<(u64, String)> },
     ClipReady { trackhash: String, entry: clips::ClipEntry, stream_url: String },
+    ClipResults { trackhash: String, query: String, results: Vec<clips::ClipResult> },
     ClipFrame { bytes: Vec<u8> },
+    LoginOk { server_url: String, username: String, token: String },
+    PulledQueue { tracks: Vec<Track>, index: usize, pos: f64 },
     Status(String),
 }
 
@@ -137,7 +142,11 @@ struct App {
     sort_modal: Option<usize>,
     playlist_modal: Option<(Track, usize, bool, String)>, // (track, selected_idx, creating_new, new_name)
     help_modal: bool,
-    lyrics_modal: Option<(String, String, u16)>,
+    lyrics_modal: Option<(String, bool, Vec<(u64, String)>, u16)>, // (title, synced, lines, scroll)
+    clip_picker_modal: Option<(String, String, Vec<clips::ClipResult>, usize)>, // (trackhash, query, results, sel)
+    clip_url_modal: Option<(String, String)>, // (trackhash, url_input)
+    login_modal: Option<(String, String, String, usize)>, // (server_url, user, pass, field_idx)
+    settings_modal: Option<(usize, bool, String)>, // (row_idx, editing, edit_buf)
     current_album_meta: Option<Album>,
     artist_page: Option<ArtistPage>,
     artist_tab: usize, // 0=Songs, 1=Albums, 2=Singles & EPs
@@ -181,6 +190,9 @@ impl App {
         nav_state.select(Some(1)); // Favorites
 
         let mut favs = cache.favorites.clone();
+        if favs.is_empty() {
+            favs = scan_local_tracks(&cfg.local_music_dir);
+        }
         sort_tracks(&mut favs, &cfg.sort_mode);
         let rows: Vec<RowItem> = favs.into_iter().map(RowItem::Track).collect();
         let mut table_state = TableState::default();
@@ -228,6 +240,10 @@ impl App {
             playlist_modal: None,
             help_modal: false,
             lyrics_modal: None,
+            clip_picker_modal: None,
+            clip_url_modal: None,
+            login_modal: None,
+            settings_modal: None,
             current_album_meta: None,
             artist_page: None,
             artist_tab: 0,
@@ -575,6 +591,17 @@ impl App {
                     self.view = "search".to_string();
                     self.set_tracks_rows(&format!("Search \"{query}\" ({})", tracks.len()), tracks, true);
                 }
+                BgMsg::SearchTop { query, res } => {
+                    self.view = "search".to_string();
+                    let mut items = vec![RowItem::Back];
+                    items.extend(res.artists.into_iter().map(RowItem::Artist));
+                    items.extend(res.albums.into_iter().map(RowItem::Album));
+                    items.extend(res.tracks.into_iter().map(RowItem::Track));
+                    let count = items.len().saturating_sub(1);
+                    self.title = format!("Search \"{query}\" ({count})");
+                    self.rows = items;
+                    self.reset_cursor();
+                }
                 BgMsg::FavToggled { trackhash, is_fav } => {
                     for row in &mut self.rows {
                         if let RowItem::Track(ref mut t) = row {
@@ -595,8 +622,37 @@ impl App {
                         self.cover_cache.insert(key, proto);
                     }
                 }
-                BgMsg::Lyrics { title, text } => {
-                    self.lyrics_modal = Some((title, text, 0));
+                BgMsg::Lyrics { title, synced, lines } => {
+                    self.lyrics_modal = Some((title, synced, lines, 0));
+                }
+                BgMsg::ClipResults { trackhash, query, results } => {
+                    if results.is_empty() {
+                        self.status_msg = "No YouTube clip results found".to_string();
+                    } else {
+                        self.clip_picker_modal = Some((trackhash, query, results, 0));
+                    }
+                }
+                BgMsg::LoginOk { server_url, username, token } => {
+                    self.cfg.server_url = server_url.clone();
+                    self.cfg.username = username.clone();
+                    self.cfg.access_token = token.clone();
+                    self.cfg.save();
+                    self.api = ApiClient::new(server_url, token);
+                    self.online = true;
+                    self.status_user = username;
+                    self.login_modal = None;
+                    self.status_msg = "Logged in — syncing library…".to_string();
+                    self.spawn_auth_check();
+                }
+                BgMsg::PulledQueue { tracks, index, pos } => {
+                    self.player.queue = tracks;
+                    self.player.index = index;
+                    self.player.position = pos;
+                    self.player.persist();
+                    if self.view == "queue" {
+                        self.render_queue();
+                    }
+                    self.status_msg = format!("Pulled {} track(s) from Navidrome", self.player.queue.len());
                 }
                 BgMsg::ClipReady { trackhash, entry, stream_url } => {
                     if !self.clip_on {
@@ -952,10 +1008,12 @@ Playback & Library
   f                  Toggle Favorite (keeps cursor)
   a / A              Enqueue / Add to Playlist (offline-safe)
   d                  Download track (or remove in Queue)
-  c                  Toggle inline synced clip (over album cover)
+  c / C / U          Toggle inline clip / Pick clip / Paste URL
   ,/.  {/}           Clip sync offset ±1s / ±10s (saved)
   b / R              Go to Album / Go to Artist
   s / S              Sort picker modal / Flip sort
+  P / ^p             Push / Pull queue with Navidrome
+  L / O              Login / Settings modal
   T                  Cycle theme (midnight/nord/gruvbox/catppuccin)
   /                  Search
   ^l                 Lyrics modal
@@ -1151,6 +1209,12 @@ Playback & Library
             let tx = self.tx.clone();
             let api = self.api.clone();
             std::thread::spawn(move || {
+                if let Ok(res) = api.search_top(&q) {
+                    if !res.artists.is_empty() || !res.albums.is_empty() || !res.tracks.is_empty() {
+                        let _ = tx.send(BgMsg::SearchTop { query: q, res });
+                        return;
+                    }
+                }
                 if let Ok(tracks) = api.search_tracks(&q) {
                     let _ = tx.send(BgMsg::Search { query: q, tracks });
                 }
@@ -1260,7 +1324,199 @@ Playback & Library
             }
             return;
         }
-        if let Some((_, _, ref mut scroll)) = self.lyrics_modal {
+        if let Some((th, query, results, mut sel)) = self.clip_picker_modal.take() {
+            match code {
+                KeyCode::Esc | KeyCode::Char('q') => {}
+                KeyCode::Char('j') | KeyCode::Down => {
+                    sel = (sel + 1).min(results.len().saturating_sub(1));
+                    self.clip_picker_modal = Some((th, query, results, sel));
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    sel = sel.saturating_sub(1);
+                    self.clip_picker_modal = Some((th, query, results, sel));
+                }
+                KeyCode::Enter | KeyCode::Char('l') => {
+                    if let Some(chosen) = results.get(sel).cloned() {
+                        let entry = clips::ClipEntry {
+                            url: chosen.url(),
+                            title: chosen.title,
+                            offset: 0.0,
+                            video_id: chosen.video_id,
+                            verified: true,
+                            synced: false,
+                        };
+                        clips::put_cached(&th, entry);
+                        self.clip_on = true;
+                        self.nav_state.select(Some(5));
+                        self.view = "queue".to_string();
+                        self.render_queue();
+                        self.start_clip_for_current();
+                    }
+                }
+                _ => self.clip_picker_modal = Some((th, query, results, sel)),
+            }
+            return;
+        }
+        if let Some((th, mut url_buf)) = self.clip_url_modal.take() {
+            match code {
+                KeyCode::Esc => {}
+                KeyCode::Enter => {
+                    let url = url_buf.trim().to_string();
+                    if !url.is_empty() {
+                        let vid = url
+                            .split("v=")
+                            .nth(1)
+                            .and_then(|s| s.split('&').next())
+                            .or_else(|| url.split("youtu.be/").nth(1).and_then(|s| s.split('?').next()))
+                            .unwrap_or("")
+                            .to_string();
+                        let entry = clips::ClipEntry {
+                            url,
+                            title: "Custom clip".to_string(),
+                            offset: 0.0,
+                            video_id: vid,
+                            verified: true,
+                            synced: false,
+                        };
+                        clips::put_cached(&th, entry);
+                        self.clip_on = true;
+                        self.nav_state.select(Some(5));
+                        self.view = "queue".to_string();
+                        self.render_queue();
+                        self.start_clip_for_current();
+                    }
+                }
+                KeyCode::Backspace => {
+                    url_buf.pop();
+                    self.clip_url_modal = Some((th, url_buf));
+                }
+                KeyCode::Char(c) => {
+                    url_buf.push(c);
+                    self.clip_url_modal = Some((th, url_buf));
+                }
+                _ => self.clip_url_modal = Some((th, url_buf)),
+            }
+            return;
+        }
+        if let Some((mut srv, mut user, mut pass, mut field)) = self.login_modal.take() {
+            match code {
+                KeyCode::Esc => {}
+                KeyCode::Tab | KeyCode::Down => {
+                    field = (field + 1) % 3;
+                    self.login_modal = Some((srv, user, pass, field));
+                }
+                KeyCode::Up | KeyCode::BackTab => {
+                    field = (field + 2) % 3;
+                    self.login_modal = Some((srv, user, pass, field));
+                }
+                KeyCode::Backspace => {
+                    match field {
+                        0 => { srv.pop(); }
+                        1 => { user.pop(); }
+                        _ => { pass.pop(); }
+                    }
+                    self.login_modal = Some((srv, user, pass, field));
+                }
+                KeyCode::Enter => {
+                    if field < 2 {
+                        field += 1;
+                        self.login_modal = Some((srv, user, pass, field));
+                    } else {
+                        let api = self.api.clone();
+                        let tx = self.tx.clone();
+                        let srv_c = srv.trim().trim_end_matches('/').to_string();
+                        let user_c = user.trim().to_string();
+                        let pass_c = pass.clone();
+                        self.status_msg = "Logging in…".to_string();
+                        self.login_modal = Some((srv, user, pass, field));
+                        std::thread::spawn(move || match api.login(&srv_c, &user_c, &pass_c) {
+                            Ok(token) => {
+                                let _ = tx.send(BgMsg::LoginOk { server_url: srv_c, username: user_c, token });
+                            }
+                            Err(e) => {
+                                let _ = tx.send(BgMsg::Status(format!("Login failed: {e}")));
+                            }
+                        });
+                    }
+                }
+                KeyCode::Char(c) if !mods.contains(KeyModifiers::CONTROL) => {
+                    match field {
+                        0 => srv.push(c),
+                        1 => user.push(c),
+                        _ => pass.push(c),
+                    }
+                    self.login_modal = Some((srv, user, pass, field));
+                }
+                _ => self.login_modal = Some((srv, user, pass, field)),
+            }
+            return;
+        }
+        if let Some((mut row, editing, mut buf)) = self.settings_modal.take() {
+            if editing {
+                match code {
+                    KeyCode::Esc => self.settings_modal = Some((row, false, String::new())),
+                    KeyCode::Enter => {
+                        match row {
+                            0 => self.cfg.server_url = buf.trim().to_string(),
+                            1 => self.cfg.local_music_dir = buf.trim().to_string(),
+                            _ => {}
+                        }
+                        self.cfg.save();
+                        self.api.base_url = self.cfg.server_url.clone();
+                        self.status_msg = "Settings saved".to_string();
+                        self.settings_modal = Some((row, false, String::new()));
+                    }
+                    KeyCode::Backspace => {
+                        buf.pop();
+                        self.settings_modal = Some((row, true, buf));
+                    }
+                    KeyCode::Char(c) => {
+                        buf.push(c);
+                        self.settings_modal = Some((row, true, buf));
+                    }
+                    _ => self.settings_modal = Some((row, true, buf)),
+                }
+                return;
+            }
+            match code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('O') => {}
+                KeyCode::Char('j') | KeyCode::Down => {
+                    row = (row + 1) % 4;
+                    self.settings_modal = Some((row, false, String::new()));
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    row = (row + 3) % 4;
+                    self.settings_modal = Some((row, false, String::new()));
+                }
+                KeyCode::Enter | KeyCode::Char('l') => {
+                    match row {
+                        0 => self.settings_modal = Some((0, true, self.cfg.server_url.clone())),
+                        1 => self.settings_modal = Some((1, true, self.cfg.local_music_dir.clone())),
+                        2 => {
+                            let next = match self.cfg.quality.as_str() {
+                                "original" => "320",
+                                "320" => "192",
+                                "192" => "128",
+                                _ => "original",
+                            };
+                            self.cfg.quality = next.to_string();
+                            self.cfg.save();
+                            self.settings_modal = Some((2, false, String::new()));
+                        }
+                        _ => {
+                            let next = next_theme(self.theme.name);
+                            self.theme = get_theme(next);
+                            self.cfg.theme = next.to_string();
+                            self.cfg.save();
+                            self.settings_modal = Some((3, false, String::new()));
+                        }
+                    }
+                }
+                _ => self.settings_modal = Some((row, false, String::new())),
+            }
+            return;
+        }
+        if let Some((_, _, _, ref mut scroll)) = self.lyrics_modal {
             match code {
                 KeyCode::Esc | KeyCode::Char('q') => self.lyrics_modal = None,
                 KeyCode::Char('l') if mods.contains(KeyModifiers::CONTROL) => self.lyrics_modal = None,
@@ -1275,11 +1531,12 @@ Playback & Library
                 let api = self.api.clone();
                 let tx = self.tx.clone();
                 self.status_msg = "Loading lyrics…".to_string();
-                std::thread::spawn(move || match api.fetch_lyrics(&track) {
-                    Ok(text) => {
+                std::thread::spawn(move || match api.fetch_lyrics_synced(&track) {
+                    Ok((synced, lines)) => {
                         let _ = tx.send(BgMsg::Lyrics {
                             title: format!("{} — {}", track.title, track.artists),
-                            text,
+                            synced,
+                            lines,
                         });
                     }
                     Err(e) => {
@@ -1466,7 +1723,7 @@ Playback & Library
                     self.start_clip_for_current();
                 }
             }
-            KeyCode::Char('p') => {
+            KeyCode::Char('p') if !mods.contains(KeyModifiers::CONTROL) => {
                 self.player.prev_track(&self.api);
                 if let Some(cur) = self.player.current_track().cloned() {
                     self.ensure_cover(&cur);
@@ -1595,6 +1852,70 @@ Playback & Library
                     self.view = "queue".to_string();
                     self.render_queue();
                     self.start_clip_for_current();
+                }
+            }
+            KeyCode::Char('C') => {
+                if let Some(track) = self.player.current_track().cloned() {
+                    let q = format!("{} {}", track.artists, track.title);
+                    let th = track.trackhash.clone();
+                    let tx = self.tx.clone();
+                    self.status_msg = "Searching clips…".to_string();
+                    std::thread::spawn(move || {
+                        let results = clips::search(&q, 8);
+                        let _ = tx.send(BgMsg::ClipResults { trackhash: th, query: q, results });
+                    });
+                } else {
+                    self.status_msg = "Nothing playing".to_string();
+                }
+            }
+            KeyCode::Char('U') => {
+                if let Some(track) = self.player.current_track().cloned() {
+                    let cur_url = clips::get_cached(&track.trackhash).map(|e| e.url).unwrap_or_default();
+                    self.clip_url_modal = Some((track.trackhash, cur_url));
+                } else {
+                    self.status_msg = "Nothing playing".to_string();
+                }
+            }
+            KeyCode::Char('L') => {
+                self.login_modal = Some((
+                    self.cfg.server_url.clone(),
+                    self.cfg.username.clone(),
+                    String::new(),
+                    if self.cfg.server_url.is_empty() { 0 } else { 1 },
+                ));
+            }
+            KeyCode::Char('O') => {
+                self.settings_modal = Some((0, false, String::new()));
+            }
+            KeyCode::Char('P') => {
+                let sub_cfg = self.cfg.subsonic.clone().or_else(|| self.cfg.navidrome.clone());
+                if let Some(sc) = sub_cfg.and_then(|c| subsonic::SubsonicClient::from_cfg(&c)) {
+                    let q = self.player.queue.clone();
+                    let idx = self.player.index;
+                    let pos = self.player.position;
+                    let tx = self.tx.clone();
+                    self.status_msg = "Pushing queue to Navidrome…".to_string();
+                    std::thread::spawn(move || match sc.push_queue(&q, idx, pos) {
+                        Ok(msg) => { let _ = tx.send(BgMsg::Status(msg)); }
+                        Err(e) => { let _ = tx.send(BgMsg::Status(e)); }
+                    });
+                } else {
+                    self.status_msg = "No navidrome/subsonic URL in config.json".to_string();
+                }
+            }
+            KeyCode::Char('p') if mods.contains(KeyModifiers::CONTROL) => {
+                let sub_cfg = self.cfg.subsonic.clone().or_else(|| self.cfg.navidrome.clone());
+                if let Some(sc) = sub_cfg.and_then(|c| subsonic::SubsonicClient::from_cfg(&c)) {
+                    let tx = self.tx.clone();
+                    self.status_msg = "Pulling queue from Navidrome…".to_string();
+                    std::thread::spawn(move || match sc.pull_queue() {
+                        Ok((tracks, index, pos)) => {
+                            let _ = tx.send(BgMsg::PulledQueue { tracks, index, pos });
+                        }
+                        Err(e) => { let _ = tx.send(BgMsg::Status(e)); }
+                    });
+                } else {
+                    self.status_msg = "No navidrome/subsonic URL in config.json".to_string();
                 }
             }
             KeyCode::Char('b') if !mods.contains(KeyModifiers::CONTROL) => {
@@ -1748,8 +2069,20 @@ Playback & Library
             self.draw_player(frame, player_area, tiny, narrow);
         }
 
-        if let Some((ref ltitle, ref ltext, scroll)) = self.lyrics_modal {
-            self.draw_lyrics_modal(frame, area, ltitle, ltext, scroll);
+        if let Some((ref ltitle, synced, ref lines, scroll)) = self.lyrics_modal {
+            self.draw_lyrics_modal(frame, area, ltitle, synced, lines, scroll);
+        }
+        if let Some((_, ref query, ref results, sel)) = self.clip_picker_modal {
+            self.draw_clip_picker_modal(frame, area, query, results, sel);
+        }
+        if let Some((_, ref url_buf)) = self.clip_url_modal {
+            self.draw_clip_url_modal(frame, area, url_buf);
+        }
+        if let Some((ref srv, ref user, ref pass, field)) = self.login_modal {
+            self.draw_login_modal(frame, area, srv, user, pass, field);
+        }
+        if let Some((row, editing, ref buf)) = self.settings_modal {
+            self.draw_settings_modal(frame, area, row, editing, buf);
         }
         if let Some(sel) = self.sort_modal {
             self.draw_sort_modal(frame, area, sel);
@@ -2411,8 +2744,16 @@ Playback & Library
         frame.render_widget(right, cols[2]);
     }
 
-    fn draw_lyrics_modal(&self, frame: &mut Frame, area: Rect, title: &str, text: &str, scroll: u16) {
-        let w = (area.width * 7 / 10).max(30).min(area.width.saturating_sub(2));
+    fn draw_lyrics_modal(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        title: &str,
+        synced: bool,
+        lines: &[(u64, String)],
+        scroll: u16,
+    ) {
+        let w = (area.width * 7 / 10).max(32).min(area.width.saturating_sub(2));
         let h = (area.height * 7 / 10).max(10).min(area.height.saturating_sub(2));
         let popup = Rect::new(
             area.x + (area.width.saturating_sub(w)) / 2,
@@ -2421,10 +2762,34 @@ Playback & Library
             h,
         );
         frame.render_widget(Clear, popup);
-        let p = Paragraph::new(text)
+        let pos_ms = (self.player.position * 1000.0).max(0.0) as u64;
+        let active_idx = if synced {
+            lines.iter().rposition(|(ts, _)| *ts <= pos_ms)
+        } else {
+            None
+        };
+        let rendered_lines: Vec<Line> = lines
+            .iter()
+            .enumerate()
+            .map(|(i, (_, text))| {
+                if active_idx == Some(i) {
+                    Line::from(Span::styled(
+                        format!("▸ {text}"),
+                        Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD),
+                    ))
+                } else {
+                    Line::from(Span::styled(text.clone(), Style::default().fg(self.theme.fg)))
+                }
+            })
+            .collect();
+        let eff_scroll = if let Some(ai) = active_idx {
+            (ai as u16).saturating_sub(h / 2)
+        } else {
+            scroll
+        };
+        let p = Paragraph::new(rendered_lines)
             .wrap(Wrap { trim: false })
-            .scroll((scroll, 0))
-            .style(Style::default().fg(self.theme.fg))
+            .scroll((eff_scroll, 0))
             .block(
                 Block::default()
                     .title(format!(" {title} (Esc/q/^l: close) "))
@@ -2433,6 +2798,139 @@ Playback & Library
                     .border_style(Style::default().fg(self.theme.accent)),
             );
         frame.render_widget(p, popup);
+    }
+
+    fn draw_clip_picker_modal(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        query: &str,
+        results: &[clips::ClipResult],
+        sel: usize,
+    ) {
+        let w = 68u16.min(area.width.saturating_sub(2));
+        let h = (results.len() as u16 + 3).clamp(6, area.height.saturating_sub(2));
+        let popup = Rect::new(
+            area.x + (area.width.saturating_sub(w)) / 2,
+            area.y + (area.height.saturating_sub(h)) / 2,
+            w,
+            h,
+        );
+        frame.render_widget(Clear, popup);
+        let items: Vec<ListItem> = results
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let txt = format!(" {} {}  [{}] {}", i + 1, trunc_str(&r.title, 38), trunc_str(&r.channel, 14), fmt_time(r.duration));
+                ListItem::new(txt).style(Style::default().fg(self.theme.fg))
+            })
+            .collect();
+        let mut st = ListState::default();
+        st.select(Some(sel));
+        let list = List::new(items)
+            .highlight_style(Style::default().bg(self.theme.sel).fg(self.theme.fg_bright).add_modifier(Modifier::BOLD))
+            .block(
+                Block::default()
+                    .title(format!(" Clip results for \"{}\" ", trunc_str(query, 28)))
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(self.theme.accent)),
+            );
+        frame.render_stateful_widget(list, popup, &mut st);
+    }
+
+    fn draw_clip_url_modal(&self, frame: &mut Frame, area: Rect, url_buf: &str) {
+        let w = 62u16.min(area.width.saturating_sub(2));
+        let h = 6u16.min(area.height.saturating_sub(2));
+        let popup = Rect::new(
+            area.x + (area.width.saturating_sub(w)) / 2,
+            area.y + (area.height.saturating_sub(h)) / 2,
+            w,
+            h,
+        );
+        frame.render_widget(Clear, popup);
+        let p = Paragraph::new(format!("\n > {url_buf}▌\n\n Enter: Use video   Esc: Cancel"))
+            .style(Style::default().fg(self.theme.fg))
+            .block(
+                Block::default()
+                    .title(" Paste YouTube URL ")
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(self.theme.accent)),
+            );
+        frame.render_widget(p, popup);
+    }
+
+    fn draw_login_modal(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        srv: &str,
+        user: &str,
+        pass: &str,
+        field: usize,
+    ) {
+        let w = 50u16.min(area.width.saturating_sub(2));
+        let h = 10u16.min(area.height.saturating_sub(2));
+        let popup = Rect::new(
+            area.x + (area.width.saturating_sub(w)) / 2,
+            area.y + (area.height.saturating_sub(h)) / 2,
+            w,
+            h,
+        );
+        frame.render_widget(Clear, popup);
+        let masked: String = "*".repeat(pass.chars().count());
+        let mark = |i: usize| if i == field { "▸" } else { " " };
+        let text = format!(
+            "\n {} Server:   {}{}\n {} Username: {}{}\n {} Password: {}{}\n\n Tab: Next field   Enter: Login   Esc: Cancel",
+            mark(0), srv, if field == 0 { "▌" } else { "" },
+            mark(1), user, if field == 1 { "▌" } else { "" },
+            mark(2), masked, if field == 2 { "▌" } else { "" },
+        );
+        let p = Paragraph::new(text)
+            .style(Style::default().fg(self.theme.fg))
+            .block(
+                Block::default()
+                    .title(" Swing Music Login ")
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(self.theme.accent)),
+            );
+        frame.render_widget(p, popup);
+    }
+
+    fn draw_settings_modal(&self, frame: &mut Frame, area: Rect, row: usize, editing: bool, buf: &str) {
+        let w = 58u16.min(area.width.saturating_sub(2));
+        let h = 10u16.min(area.height.saturating_sub(2));
+        let popup = Rect::new(
+            area.x + (area.width.saturating_sub(w)) / 2,
+            area.y + (area.height.saturating_sub(h)) / 2,
+            w,
+            h,
+        );
+        frame.render_widget(Clear, popup);
+        let rows_data = [
+            ("Server URL", if editing && row == 0 { format!("{buf}▌") } else { self.cfg.server_url.clone() }),
+            ("Local Music", if editing && row == 1 { format!("{buf}▌") } else { self.cfg.local_music_dir.clone() }),
+            ("Quality", self.cfg.quality.clone()),
+            ("Theme", self.theme.name.to_string()),
+        ];
+        let items: Vec<ListItem> = rows_data
+            .iter()
+            .map(|(k, v)| ListItem::new(format!(" {k:<12}: {v}")).style(Style::default().fg(self.theme.fg)))
+            .collect();
+        let mut st = ListState::default();
+        st.select(Some(row));
+        let list = List::new(items)
+            .highlight_style(Style::default().bg(self.theme.sel).fg(self.theme.fg_bright).add_modifier(Modifier::BOLD))
+            .block(
+                Block::default()
+                    .title(" Settings (j/k, Enter, Esc/O) ")
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(self.theme.accent)),
+            );
+        frame.render_stateful_widget(list, popup, &mut st);
     }
 }
 

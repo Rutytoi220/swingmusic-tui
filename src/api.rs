@@ -11,6 +11,13 @@ pub struct ArtistPage {
 }
 
 #[derive(Clone)]
+pub struct TopSearchResult {
+    pub artists: Vec<Artist>,
+    pub albums: Vec<Album>,
+    pub tracks: Vec<Track>,
+}
+
+#[derive(Clone)]
 pub struct ApiClient {
     pub base_url: String,
     pub token: String,
@@ -221,6 +228,85 @@ impl ApiClient {
         Ok(arr.iter().map(|t| parse_track(t, false)).collect())
     }
 
+    pub fn search_top(&self, q: &str) -> Result<TopSearchResult, String> {
+        let encoded = q.replace(' ', "%20");
+        let v = self.get_json(&format!("/search/top?q={encoded}"), 8)?;
+        let artists = v
+            .get("artists")
+            .and_then(|x| x.as_array())
+            .map(|a| a.iter().map(parse_artist).collect())
+            .unwrap_or_default();
+        let albums = v
+            .get("albums")
+            .and_then(|x| x.as_array())
+            .map(|a| a.iter().map(parse_album).collect())
+            .unwrap_or_default();
+        let tracks = v
+            .get("tracks")
+            .and_then(|x| x.as_array())
+            .map(|a| a.iter().map(|t| parse_track(t, false)).collect())
+            .unwrap_or_default();
+        Ok(TopSearchResult {
+            artists,
+            albums,
+            tracks,
+        })
+    }
+
+    pub fn login(&self, server_url: &str, username: &str, password: &str) -> Result<String, String> {
+        let base = server_url.trim().trim_end_matches('/');
+        let url = format!("{base}/auth/login");
+        let resp = self
+            .agent(10)
+            .post(&url)
+            .send_json(serde_json::json!({ "username": username, "password": password }))
+            .map_err(|e| e.to_string())?;
+        let v: Value = resp.into_json().map_err(|e| e.to_string())?;
+        let token = v
+            .get("accesstoken")
+            .or_else(|| v.get("access_token"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        if token.is_empty() {
+            return Err("No access token returned".to_string());
+        }
+        Ok(token)
+    }
+
+    pub fn fetch_lyrics_synced(&self, track: &Track) -> Result<(bool, Vec<(u64, String)>), String> {
+        let v = self.post_json(
+            "/lyrics",
+            serde_json::json!({
+                "trackhash": track.trackhash,
+                "filepath": track.filepath,
+            }),
+            8,
+        )?;
+        let synced = v.get("synced").and_then(|x| x.as_bool()).unwrap_or(false);
+        let lyrics = v
+            .get("lyrics")
+            .ok_or_else(|| "No lyrics found".to_string())?;
+        if let Some(s) = lyrics.as_str() {
+            return Ok((false, s.lines().map(|l| (0, l.to_string())).collect()));
+        }
+        if let Some(arr) = lyrics.as_array() {
+            let lines: Vec<(u64, String)> = arr
+                .iter()
+                .filter_map(|item| {
+                    let text = item.get("text").and_then(|t| t.as_str())?.to_string();
+                    let ts = item
+                        .get("time")
+                        .and_then(|t| t.as_f64())
+                        .unwrap_or(0.0) as u64;
+                    Some((ts, text))
+                })
+                .collect();
+            return Ok((synced, lines));
+        }
+        Err("No lyrics found".to_string())
+    }
+
     pub fn search_tracks(&self, q: &str) -> Result<Vec<Track>, String> {
         let encoded = q.replace(' ', "%20");
         let v = self.get_json(&format!("/search/tracks?q={encoded}&limit=100"), 8)?;
@@ -320,31 +406,6 @@ impl ApiClient {
         std::io::copy(&mut resp.into_reader(), &mut file).map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
         Ok(format!("Downloaded: {}", track.title))
-    }
-
-    pub fn fetch_lyrics(&self, track: &Track) -> Result<String, String> {
-        let v = self.post_json(
-            "/lyrics",
-            serde_json::json!({
-                "trackhash": track.trackhash,
-                "filepath": track.filepath,
-            }),
-            8,
-        )?;
-        let lyrics = v
-            .get("lyrics")
-            .ok_or_else(|| "No lyrics found".to_string())?;
-        if let Some(s) = lyrics.as_str() {
-            return Ok(s.to_string());
-        }
-        if let Some(arr) = lyrics.as_array() {
-            let lines: Vec<String> = arr
-                .iter()
-                .filter_map(|item| item.get("text").and_then(|t| t.as_str()).map(|s| s.to_string()))
-                .collect();
-            return Ok(lines.join("\n"));
-        }
-        Err("No lyrics found".to_string())
     }
 }
 
