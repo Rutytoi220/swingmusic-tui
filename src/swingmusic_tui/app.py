@@ -123,12 +123,12 @@ def make_progress_bar(pos: float, dur: float, width: int = 28) -> str:
 
 
 NAV_ITEMS: list[tuple[str, str]] = [
-    ("home", "⌂  Home"),
-    ("favorites", "♥  Favorites"),
-    ("albums", "◎  Albums"),
-    ("artists", "♪  Artists"),
-    ("playlists", "☰  Playlists"),
-    ("queue", "≡  Queue"),
+    ("home", "󰋜 Home"),
+    ("favorites", "󰋑 Favorites"),
+    ("albums", "󰀥 Albums"),
+    ("artists", "󰠃 Artists"),
+    ("playlists", "󰲸 Playlists"),
+    ("queue", "󰎈 Queue"),
 ]
 
 
@@ -905,7 +905,7 @@ class SwingMusicApp(App):
     }
 
     #sidebar {
-        width: 22;
+        width: 17;
         background: transparent;
         border-right: solid $sw-border;
         padding: 1 0;
@@ -918,8 +918,8 @@ class SwingMusicApp(App):
     }
 
     #nav-list > ListItem {
-        padding: 0 2;
-        height: 3;
+        padding: 0 1;
+        height: 2;
         content-align: left middle;
         color: $sw-muted;
         background: transparent;
@@ -938,7 +938,7 @@ class SwingMusicApp(App):
     }
 
     #server-badge {
-        padding: 1 2 0 2;
+        padding: 1 1 0 1;
         color: $sw-dim;
         height: auto;
         background: transparent;
@@ -1336,17 +1336,19 @@ class SwingMusicApp(App):
         height: 3;
         content-align: left middle;
         background: transparent;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
     }
 
     #now-playing-center {
-        width: 44;
+        width: 40;
         height: 3;
         content-align: center middle;
         background: transparent;
     }
 
     #now-playing-right {
-        width: 26;
+        width: 24;
         height: 3;
         content-align: right middle;
         color: $sw-muted;
@@ -1539,6 +1541,7 @@ class SwingMusicApp(App):
         self.player.restore_saved_session()
         self.set_interval(0.5, self._refresh_player_bar)
         self.set_interval(60.0, self._auto_sync_tick)
+        self._apply_responsive_layout(self.size.width, self.size.height)
         self._refresh_player_bar()
 
         if not self.cfg.server_url or not self.cfg.access_token:
@@ -1955,7 +1958,60 @@ class SwingMusicApp(App):
     def _set_status(self, msg: str) -> None:
         self.query_one("#status-line", Static).update(msg)
 
+    def _apply_responsive_layout(self, width: int, height: int) -> None:
+        """Adapt chrome smoothly down to tiny terminals (~10x10 cells)."""
+        tiny = width < 30 or height < 12
+        narrow = width < 64
+        try:
+            sidebar = self.query_one("#sidebar", Vertical)
+            top_bar = self.query_one("#top-bar", Horizontal)
+            sort_badge = self.query_one("#sort-badge", Static)
+            status = self.query_one("#status-line", Static)
+            player_bar = self.query_one("#player-bar", Horizontal)
+            np_left = self.query_one("#now-playing-left", Static)
+            np_center = self.query_one("#now-playing-center", Static)
+            np_right = self.query_one("#now-playing-right", Static)
+        except Exception:
+            return
+
+        if tiny:
+            sidebar.styles.display = "none"
+            top_bar.styles.display = "none"
+            status.styles.display = "none"
+            np_center.styles.display = "none"
+            np_right.styles.display = "none"
+            player_bar.styles.display = "block" if height >= 5 else "none"
+            player_bar.styles.height = 1
+            player_bar.styles.padding = (0, 0)
+            np_left.styles.height = 1
+            return
+
+        top_bar.styles.display = "block"
+        top_bar.styles.height = 2 if height < 18 else 3
+        status.styles.display = "none" if height < 16 else "block"
+        player_bar.styles.display = "block"
+        player_bar.styles.height = 2 if height < 18 else 4
+        player_bar.styles.padding = (0, 1) if narrow else (0, 2)
+        np_left.styles.height = 1 if height < 18 else 3
+
+        if narrow:
+            sidebar.styles.display = "none" if width < 40 else "block"
+            sidebar.styles.width = 14
+            sort_badge.styles.display = "none"
+            np_right.styles.display = "none"
+            np_center.styles.display = "none" if width < 46 else "block"
+            np_center.styles.width = 24
+        else:
+            sidebar.styles.display = "block"
+            sidebar.styles.width = 17
+            sort_badge.styles.display = "block"
+            np_center.styles.display = "block"
+            np_center.styles.width = 34 if width < 92 else 40
+            np_right.styles.display = "none" if width < 80 else "block"
+            np_right.styles.width = 22 if width < 100 else 24
+
     def on_resize(self, event: events.Resize) -> None:
+        self._apply_responsive_layout(event.size.width, event.size.height)
         if self.current_view == "queue" and not self.subview_stack:
             # Drop the cover's intrinsic width so the panel can shrink back to
             # its percentage width, then re-render once the new layout settles.
@@ -1968,9 +2024,9 @@ class SwingMusicApp(App):
             self.call_after_refresh(self._queue_after_resize)
         elif self._in_album_grid() and self._album_grid_items:
             try:
-                sidebar_w = self.query_one("#sidebar").size.width or 22
+                sidebar_w = self.query_one("#sidebar").size.width or 17
             except Exception:
-                sidebar_w = 22
+                sidebar_w = 17
             est_w = max(20, event.size.width - sidebar_w)
             if abs(est_w - self._album_grid_last_width) >= 6:
                 self.call_after_refresh(self._reflow_album_grid_if_needed, est_w)
