@@ -1461,6 +1461,7 @@ class SwingMusicApp(App):
         self._sync_in_progress: bool = False
         self._last_nav_activate: float = 0.0
         self._last_layout_key: tuple[bool, ...] | None = None
+        self._rendered_fav_sig: tuple[tuple[str, bool], ...] | None = None
         self._local_tracks_cache: list[Track] | None = None
         self.albums_view_mode: str = "grid"
         self._album_grid_items: list[Album] = []
@@ -1559,6 +1560,7 @@ class SwingMusicApp(App):
                         if isinstance(d, dict)
                     ]
                     cached_tracks = sort_tracks(cached_tracks, self.cfg.sort_mode)
+                    self._rendered_fav_sig = tuple((t.trackhash or t.title, bool(t.is_favorite)) for t in cached_tracks)
                     self._render_tracks(f"♥ Favorites ({len(cached_tracks)})", cached_tracks, False)
             except Exception:
                 pass
@@ -2354,16 +2356,22 @@ class SwingMusicApp(App):
                 self.call_from_thread(self._render_folder, res)
             elif view == "favorites":
                 tracks = sort_tracks(self.api.get_favorites(5000), sort_mode)
-                try:
-                    save_library_cache("favorites", [asdict(t) for t in tracks])
-                except Exception:
-                    pass
+                sig = tuple((t.trackhash or t.title, bool(t.is_favorite)) for t in tracks)
+                unchanged = not ql and self._rendered_fav_sig == sig
+                if not unchanged:
+                    self._rendered_fav_sig = sig
+                    try:
+                        save_library_cache("favorites", [asdict(t) for t in tracks])
+                    except Exception:
+                        pass
                 if ql:
                     full = tracks
                     tracks = [t for t in full if ql in t.title.lower() or ql in t.artists.lower() or ql in t.album.lower()]
                     self.call_from_thread(self._render_tracks, f"♥ Favorites • Filter: \"{q}\" ({len(tracks)})", tracks, False, full)
-                else:
+                elif not unchanged:
                     self.call_from_thread(self._render_tracks, f"♥ Favorites ({len(tracks)})", tracks, False)
+                else:
+                    self.call_from_thread(self._set_status, f"{len(tracks)} tracks  •  Enter/l: Play  a: Queue  A: Playlist  d: Download  f: Fav  s: Sort")
             elif view == "albums":
                 if q:
                     albums = self.api.search_albums(q)
