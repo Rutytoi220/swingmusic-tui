@@ -1460,6 +1460,7 @@ class SwingMusicApp(App):
         self._scrobbled_key: str = ""
         self._sync_in_progress: bool = False
         self._last_nav_activate: float = 0.0
+        self._last_layout_key: tuple[bool, ...] | None = None
         self._local_tracks_cache: list[Track] | None = None
         self.albums_view_mode: str = "grid"
         self._album_grid_items: list[Album] = []
@@ -1962,6 +1963,10 @@ class SwingMusicApp(App):
         """Adapt chrome smoothly down to tiny terminals (~10x10 cells)."""
         tiny = width < 30 or height < 12
         narrow = width < 64
+        key = (tiny, narrow, width < 40, width < 46, width < 80, width < 92, width < 100, height < 5, height < 16, height < 18)
+        if key == self._last_layout_key:
+            return
+        self._last_layout_key = key
         try:
             sidebar = self.query_one("#sidebar", Vertical)
             top_bar = self.query_one("#top-bar", Horizontal)
