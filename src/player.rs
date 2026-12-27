@@ -198,12 +198,15 @@ impl MpvPlayer {
         } else {
             return;
         };
-        let _ = self.send_cmd(json!({ "command": ["loadfile", target, "replace"] }));
+        if start_pos > 1.0 {
+            let _ = self.send_cmd(json!({
+                "command": ["loadfile", target, "replace", -1, { "start": format!("{start_pos:.1}") }]
+            }));
+        } else {
+            let _ = self.send_cmd(json!({ "command": ["loadfile", target, "replace"] }));
+        }
         let _ = self.send_cmd(json!({ "command": ["set_property", "pause", false] }));
         let _ = self.send_cmd(json!({ "command": ["set_property", "volume", self.volume] }));
-        if start_pos > 1.0 {
-            let _ = self.send_cmd(json!({ "command": ["seek", start_pos, "absolute"] }));
-        }
         self.position = start_pos;
         self.duration = track.duration;
         self.playing = true;
