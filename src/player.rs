@@ -23,6 +23,8 @@ pub struct MpvPlayer {
     pub local_music_dir: String,
     pub last_poll: Instant,
     pub last_save: Instant,
+    track_started_at: Instant,
+    track_has_played: bool,
 }
 
 impl MpvPlayer {
@@ -45,6 +47,8 @@ impl MpvPlayer {
             local_music_dir,
             last_poll: Instant::now(),
             last_save: Instant::now(),
+            track_started_at: Instant::now(),
+            track_has_played: false,
         }
     }
 
@@ -211,6 +215,8 @@ impl MpvPlayer {
         self.duration = track.duration;
         self.playing = true;
         self.paused = false;
+        self.track_started_at = Instant::now();
+        self.track_has_played = false;
         self.persist();
     }
 
@@ -301,7 +307,13 @@ impl MpvPlayer {
         }
         if let Some(v) = self.send_cmd(json!({ "command": ["get_property", "idle-active"] })) {
             let idle = v.get("data").and_then(|x| x.as_bool()).unwrap_or(false);
-            if idle && self.playing && !self.paused {
+            if !idle {
+                self.track_has_played = true;
+            } else if self.playing
+                && !self.paused
+                && (self.track_has_played
+                    || self.track_started_at.elapsed() >= Duration::from_secs(4))
+            {
                 if self.repeat == "one" {
                     self.play_current(api, 0.0);
                 } else {
