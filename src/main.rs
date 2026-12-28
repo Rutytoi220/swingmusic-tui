@@ -901,6 +901,11 @@ impl App {
     }
 
     fn start_clip_for_current(&mut self) {
+        self.stop_clip_stream();
+        self.clip_frame = None;
+        self.clip_stream_url.clear();
+        self.clip_entry = None;
+        self.clip_retries = 0;
         let Some(track) = self.player.current_track().cloned() else {
             self.status_msg = "Nothing playing — play a track first".to_string();
             return;
