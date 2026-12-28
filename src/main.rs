@@ -2389,34 +2389,34 @@ Playback & Library
             let top_inner = top_block.inner(chunks[0]);
             frame.render_widget(top_block, chunks[0]);
 
-            if !narrow && top_inner.width > 40 {
-                let badge_text = format!("⇅ {}", sort_label(self.current_sort_mode()));
-                let badge_w = (badge_text.chars().count() as u16 + 4).min(24);
+            if !narrow && top_inner.width > 40 && self.view != "queue" {
+                let badge_text = format!(" ⇅ {} ", sort_label(self.current_sort_mode()));
+                let badge_w = (badge_text.chars().count() as u16).min(24);
                 let hcols = Layout::default()
                     .direction(Direction::Horizontal)
-                    .constraints([Constraint::Min(1), Constraint::Length(badge_w)])
+                    .constraints([Constraint::Min(1), Constraint::Length(badge_w + 1)])
                     .split(top_inner);
+                let line_y = hcols[0].y + 1.min(hcols[0].height.saturating_sub(1));
                 let title = Paragraph::new(Line::from(Span::styled(
                     format!("  {}", self.title),
                     Style::default().fg(self.theme.fg_bright).add_modifier(Modifier::BOLD),
                 )));
-                frame.render_widget(title, Rect::new(hcols[0].x, hcols[0].y + 1.min(hcols[0].height.saturating_sub(1)), hcols[0].width, 1));
-                let badge = Paragraph::new(badge_text)
-                    .alignment(Alignment::Center)
-                    .style(Style::default().fg(self.theme.accent))
-                    .block(
-                        Block::default()
-                            .borders(Borders::ALL)
-                            .border_type(BorderType::Rounded)
-                            .border_style(Style::default().fg(self.theme.accent_border)),
-                    );
-                frame.render_widget(badge, hcols[1]);
+                frame.render_widget(title, Rect::new(hcols[0].x, line_y, hcols[0].width, 1));
+                let badge = Paragraph::new(Line::from(Span::styled(
+                    badge_text,
+                    Style::default()
+                        .fg(self.theme.accent)
+                        .bg(self.theme.subtle_sel),
+                )))
+                .alignment(Alignment::Right);
+                frame.render_widget(badge, Rect::new(hcols[1].x, line_y, badge_w, 1));
             } else {
+                let line_y = top_inner.y + 1.min(top_inner.height.saturating_sub(1));
                 let title = Paragraph::new(Line::from(Span::styled(
-                    format!(" {}", self.title),
+                    format!("  {}", self.title),
                     Style::default().fg(self.theme.fg_bright).add_modifier(Modifier::BOLD),
                 )));
-                frame.render_widget(title, top_inner);
+                frame.render_widget(title, Rect::new(top_inner.x, line_y, top_inner.width, 1));
             }
             chunks[1]
         };
