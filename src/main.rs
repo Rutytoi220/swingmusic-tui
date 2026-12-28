@@ -1,6 +1,7 @@
 mod api;
 mod clips;
 mod config;
+mod mpris;
 mod offline_pl;
 mod player;
 mod scrobble;
@@ -163,6 +164,7 @@ struct App {
     pending_g: Option<Instant>,
     scrobbled_key: String,
     last_sync: Instant,
+    mpris: Option<mpris::MprisHandle>,
     should_quit: bool,
 }
 
@@ -261,10 +263,146 @@ impl App {
             pending_g: None,
             scrobbled_key: String::new(),
             last_sync: Instant::now(),
+            mpris: mpris::MprisHandle::start(),
             should_quit: false,
         };
         app.spawn_auth_check();
         app
+    }
+
+    fn poll_mpris(&mut self) {
+        let cmds: Vec<mpris::MprisCmd> = match self.mpris.as_ref() {
+            Some(h) => {
+                let mut v = Vec::new();
+                while let Ok(c) = h.rx.try_recv() {
+                    v.push(c);
+                }
+                v
+            }
+            None => return,
+        };
+        for cmd in cmds {
+            match cmd {
+                mpris::MprisCmd::Play => {
+                    if !self.player.playing || self.player.paused {
+                        self.player.toggle_pause(&self.api);
+                        if self.clip_on && !self.player.paused {
+                            self.restart_clip_stream();
+                        }
+                    }
+                }
+                mpris::MprisCmd::Pause => {
+                    if self.player.playing && !self.player.paused {
+                        self.player.toggle_pause(&self.api);
+                        if self.clip_on {
+                            self.stop_clip_stream();
+                        }
+                    }
+                }
+                mpris::MprisCmd::PlayPause => {
+                    self.player.toggle_pause(&self.api);
+                    if self.clip_on {
+                        if self.player.paused {
+                            self.stop_clip_stream();
+                        } else {
+                            self.restart_clip_stream();
+                        }
+                    }
+                }
+                mpris::MprisCmd::Stop => {
+                    if self.player.playing && !self.player.paused {
+                        self.player.toggle_pause(&self.api);
+                    }
+                    if self.clip_on {
+                        self.stop_clip_stream();
+                    }
+                }
+                mpris::MprisCmd::Next => {
+                    self.player.next_track(&self.api);
+                    if self.clip_on {
+                        self.start_clip_for_current();
+                    }
+                }
+                mpris::MprisCmd::Previous => {
+                    self.player.prev_track(&self.api);
+                    if self.clip_on {
+                        self.start_clip_for_current();
+                    }
+                }
+                mpris::MprisCmd::Seek(delta) => {
+                    self.player.seek(delta);
+                    if self.clip_on && !self.player.paused {
+                        self.restart_clip_stream();
+                    }
+                }
+                mpris::MprisCmd::SetPosition(pos) => {
+                    let delta = pos - self.player.position;
+                    self.player.seek(delta);
+                    if self.clip_on && !self.player.paused {
+                        self.restart_clip_stream();
+                    }
+                }
+                mpris::MprisCmd::SetVolume(vol) => {
+                    let pct = (vol * 100.0).round() as i64;
+                    self.player.set_volume(pct);
+                    self.cfg.volume = self.player.volume;
+                    self.cfg.save();
+                }
+                mpris::MprisCmd::SetShuffle(want) => {
+                    if self.player.shuffle != want {
+                        let s = self.player.toggle_shuffle();
+                        self.cfg.shuffle = s;
+                        self.cfg.save();
+                    }
+                }
+                mpris::MprisCmd::SetLoopStatus(status) => {
+                    let rep = match status.as_str() {
+                        "Playlist" => "all",
+                        "Track" => "one",
+                        _ => "off",
+                    };
+                    self.player.repeat = rep.to_string();
+                    self.cfg.repeat = self.player.repeat.clone();
+                    self.cfg.save();
+                }
+                mpris::MprisCmd::Quit => {
+                    self.should_quit = true;
+                }
+            }
+        }
+    }
+
+    fn sync_mpris(&mut self) {
+        if self.mpris.is_none() {
+            return;
+        }
+        let track = self.player.current_track();
+        let art_url = track
+            .filter(|t| !t.image.is_empty() && !self.api.base_url.is_empty())
+            .map(|t| {
+                format!(
+                    "{}/img/thumbnail/medium/{}",
+                    self.api.base_url.trim_end_matches('/'),
+                    t.image
+                )
+            })
+            .unwrap_or_default();
+        let st = mpris::MprisState::from_player(
+            track,
+            art_url,
+            self.player.playing,
+            self.player.paused,
+            self.player.position,
+            self.player.duration,
+            self.player.volume,
+            self.player.shuffle,
+            &self.player.repeat,
+            self.player.queue.len(),
+            self.player.index,
+        );
+        if let Some(h) = self.mpris.as_mut() {
+            h.update(st);
+        }
     }
 
     fn ensure_album_cover(&mut self, album: &Album) {
@@ -3079,7 +3217,9 @@ fn main() -> io::Result<()> {
 
     while !app.should_quit {
         app.handle_bg();
+        app.poll_mpris();
         app.player.poll(&app.api);
+        app.sync_mpris();
         app.check_scrobble();
         // Watchdog: if the clip stream stalled or dropped after a few seconds, auto-reconnect at live position!
         if app.clip_on
