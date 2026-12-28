@@ -636,8 +636,49 @@ impl App {
                             .favorites
                             .iter()
                             .zip(favs.iter())
-                            .all(|(a, b)| a.trackhash == b.trackhash && a.is_favorite == b.is_favorite);
+                            .all(|(a, b)| {
+                                a.trackhash == b.trackhash
+                                    && a.is_favorite == b.is_favorite
+                                    && a.filepath == b.filepath
+                                    && a.albumhash == b.albumhash
+                                    && a.image == b.image
+                                    && a.title == b.title
+                                    && a.artists == b.artists
+                                    && a.album == b.album
+                                    && a.date == b.date
+                                    && (a.duration - b.duration).abs() < 0.01
+                            });
                     if !same {
+                        // Also refresh any matching tracks already sitting in the saved queue/session
+                        let by_hash: HashMap<&str, &Track> =
+                            favs.iter().map(|t| (t.trackhash.as_str(), t)).collect();
+                        let mut queue_changed = false;
+                        for qt in self.player.queue.iter_mut() {
+                            if let Some(fresh) = by_hash.get(qt.trackhash.as_str()) {
+                                if qt.filepath != fresh.filepath
+                                    || qt.albumhash != fresh.albumhash
+                                    || qt.image != fresh.image
+                                    || qt.title != fresh.title
+                                    || qt.artists != fresh.artists
+                                    || qt.album != fresh.album
+                                {
+                                    self.cover_cache.remove(&qt.trackhash);
+                                    self.cover_requested.retain(|h| h != &qt.trackhash);
+                                    qt.filepath = fresh.filepath.clone();
+                                    qt.albumhash = fresh.albumhash.clone();
+                                    qt.image = fresh.image.clone();
+                                    qt.title = fresh.title.clone();
+                                    qt.artists = fresh.artists.clone();
+                                    qt.album = fresh.album.clone();
+                                    qt.duration = fresh.duration;
+                                    qt.date = fresh.date;
+                                    queue_changed = true;
+                                }
+                            }
+                        }
+                        if queue_changed {
+                            self.player.persist();
+                        }
                         // Store RAW server order (Newest -> Oldest) so sorting never corrupts the cache!
                         self.cache.favorites = favs.clone();
                         save_library_cache(&self.cache);
