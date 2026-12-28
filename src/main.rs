@@ -46,7 +46,7 @@ const NAV_ITEMS: [(&str, &str); 6] = [
     ("queue", "󰎈 Queue"),
 ];
 
-const SORT_MODES: [&str; 12] = [
+const SORT_MODES: [&str; 18] = [
     "popularity",
     "newest",
     "oldest",
@@ -55,9 +55,15 @@ const SORT_MODES: [&str; 12] = [
     "title_asc",
     "title_desc",
     "artist_asc",
+    "artist_desc",
+    "artist_count_desc",
+    "artist_count_asc",
     "album_asc",
+    "album_desc",
     "duration_asc",
     "duration_desc",
+    "track_num",
+    "random",
     "default",
 ];
 
@@ -71,9 +77,15 @@ fn sort_label(mode: &str) -> &'static str {
         "title_asc" => "Title A → Z",
         "title_desc" => "Title Z → A",
         "artist_asc" => "Artist A → Z",
+        "artist_desc" => "Artist Z → A",
+        "artist_count_desc" => "Artist Most Tracks",
+        "artist_count_asc" => "Artist Fewest Tracks",
         "album_asc" => "Album A → Z",
+        "album_desc" => "Album Z → A",
         "duration_asc" => "Duration ↑",
         "duration_desc" => "Duration ↓",
+        "track_num" => "Track # ↑",
+        "random" => "Random / Shuffle",
         "default" => "Default / Track #",
         _ => "Newest → Oldest",
     }
@@ -3230,6 +3242,30 @@ fn sort_tracks(tracks: &mut [Track], mode: &str) {
                 .then_with(|| a.album.to_lowercase().cmp(&b.album.to_lowercase()))
                 .then_with(|| a.track_num.cmp(&b.track_num))
         }),
+        "artist_desc" => tracks.sort_by(|a, b| {
+            b.artists
+                .to_lowercase()
+                .cmp(&a.artists.to_lowercase())
+                .then_with(|| a.album.to_lowercase().cmp(&b.album.to_lowercase()))
+                .then_with(|| a.track_num.cmp(&b.track_num))
+        }),
+        "artist_count_desc" | "artist_count_asc" => {
+            let mut counts: HashMap<String, usize> = HashMap::new();
+            for t in tracks.iter() {
+                *counts.entry(t.artists.to_lowercase()).or_insert(0) += 1;
+            }
+            let desc = mode == "artist_count_desc";
+            tracks.sort_by(|a, b| {
+                let aa = a.artists.to_lowercase();
+                let bb = b.artists.to_lowercase();
+                let ca = counts.get(&aa).copied().unwrap_or(0);
+                let cb = counts.get(&bb).copied().unwrap_or(0);
+                let ord = if desc { cb.cmp(&ca) } else { ca.cmp(&cb) };
+                ord.then_with(|| aa.cmp(&bb))
+                    .then_with(|| a.album.to_lowercase().cmp(&b.album.to_lowercase()))
+                    .then_with(|| a.track_num.cmp(&b.track_num))
+            });
+        }
         "album_asc" => tracks.sort_by(|a, b| {
             a.album
                 .to_lowercase()
@@ -3238,8 +3274,39 @@ fn sort_tracks(tracks: &mut [Track], mode: &str) {
                 .then_with(|| a.track_num.cmp(&b.track_num))
                 .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
         }),
+        "album_desc" => tracks.sort_by(|a, b| {
+            b.album
+                .to_lowercase()
+                .cmp(&a.album.to_lowercase())
+                .then_with(|| a.disc.cmp(&b.disc))
+                .then_with(|| a.track_num.cmp(&b.track_num))
+                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+        }),
         "duration_asc" => tracks.sort_by(|a, b| a.duration.total_cmp(&b.duration)),
         "duration_desc" => tracks.sort_by(|a, b| b.duration.total_cmp(&a.duration)),
+        "track_num" => tracks.sort_by(|a, b| {
+            let ha = a.track_num > 0;
+            let hb = b.track_num > 0;
+            hb.cmp(&ha)
+                .then_with(|| a.track_num.cmp(&b.track_num))
+                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+        }),
+        "random" => {
+            if tracks.len() > 1 {
+                let mut seed = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0x9e37_79b9_7f4a_7c15);
+                for i in (1..tracks.len()).rev() {
+                    seed ^= seed >> 12;
+                    seed ^= seed << 25;
+                    seed ^= seed >> 27;
+                    let r = seed.wrapping_mul(0x2545_f491_4f6c_dd1d);
+                    let j = (r as usize) % (i + 1);
+                    tracks.swap(i, j);
+                }
+            }
+        }
         _ => {}
     }
 }
