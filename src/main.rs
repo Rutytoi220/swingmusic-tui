@@ -156,6 +156,7 @@ struct App {
     sort_modal: Option<usize>,
     playlist_modal: Option<(Track, usize, bool, String)>, // (track, selected_idx, creating_new, new_name)
     help_modal: bool,
+    help_scroll: u16,
     lyrics_modal: Option<(String, bool, Vec<(u64, String)>, u16)>, // (title, synced, lines, scroll)
     clip_picker_modal: Option<(String, String, Vec<clips::ClipResult>, usize)>, // (trackhash, query, results, sel)
     clip_url_modal: Option<(String, String)>, // (trackhash, url_input)
@@ -255,6 +256,7 @@ impl App {
             sort_modal: None,
             playlist_modal: None,
             help_modal: false,
+            help_scroll: 0,
             lyrics_modal: None,
             clip_picker_modal: None,
             clip_url_modal: None,
@@ -1221,22 +1223,29 @@ Playback & Library
   /                  Search
   ^l                 Lyrics modal
   q / :q / :wq       Quit";
-        let w = 66u16.min(area.width.saturating_sub(2));
-        let h = 24u16.min(area.height.saturating_sub(2));
+        let w = 68u16.min(area.width.saturating_sub(2));
+        let h = 30u16.min(area.height.saturating_sub(2));
         let popup = Rect::new(
             area.x + (area.width.saturating_sub(w)) / 2,
             area.y + (area.height.saturating_sub(h)) / 2,
             w,
             h,
         );
+        let total_lines = text.lines().count() as u16;
+        let inner_h = h.saturating_sub(2);
+        let max_scroll = total_lines.saturating_sub(inner_h);
+        let scroll = self.help_scroll.min(max_scroll);
         frame.render_widget(Clear, popup);
-        let p = Paragraph::new(text).style(Style::default().fg(self.theme.fg)).block(
-            Block::default()
-                .title(" Keybinds (Esc / q / ? to close) ")
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(self.theme.accent)),
-        );
+        let p = Paragraph::new(text)
+            .scroll((scroll, 0))
+            .style(Style::default().fg(self.theme.fg))
+            .block(
+                Block::default()
+                    .title(" Keybinds (j/k scroll · Esc/q/? close) ")
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(self.theme.accent)),
+            );
         frame.render_widget(p, popup);
     }
 
@@ -1475,8 +1484,23 @@ Playback & Library
             return;
         }
         if self.help_modal {
-            if matches!(code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?')) {
-                self.help_modal = false;
+            match code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') => self.help_modal = false,
+                KeyCode::Char('j') | KeyCode::Down => {
+                    self.help_scroll = self.help_scroll.saturating_add(1);
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    self.help_scroll = self.help_scroll.saturating_sub(1);
+                }
+                KeyCode::Char('d') if mods.contains(KeyModifiers::CONTROL) => {
+                    self.help_scroll = self.help_scroll.saturating_add(8);
+                }
+                KeyCode::Char('u') if mods.contains(KeyModifiers::CONTROL) => {
+                    self.help_scroll = self.help_scroll.saturating_sub(8);
+                }
+                KeyCode::Char('g') | KeyCode::Home => self.help_scroll = 0,
+                KeyCode::Char('G') | KeyCode::End => self.help_scroll = 100,
+                _ => {}
             }
             return;
         }
@@ -2006,7 +2030,10 @@ Playback & Library
                 };
                 self.apply_sort_mode(flipped);
             }
-            KeyCode::Char('?') => self.help_modal = true,
+            KeyCode::Char('?') => {
+                self.help_modal = true;
+                self.help_scroll = 0;
+            }
             KeyCode::Char('A') => {
                 if let Some(idx) = self.table_state.selected() {
                     if let Some(RowItem::Track(t)) = self.rows.get(idx).cloned() {
