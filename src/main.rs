@@ -108,7 +108,7 @@ enum BgMsg {
     Lyrics { title: String, synced: bool, lines: Vec<(u64, String)> },
     ClipReady { trackhash: String, entry: clips::ClipEntry, stream_url: String },
     ClipResults { trackhash: String, query: String, results: Vec<clips::ClipResult> },
-    ClipFrame { bytes: Vec<u8> },
+    ClipFrame { trackhash: String, bytes: Vec<u8> },
     LoginOk { server_url: String, username: String, token: String },
     PulledQueue { tracks: Vec<Track>, index: usize, pos: f64 },
     Status(String),
@@ -862,8 +862,11 @@ impl App {
                     self.clip_entry = Some(entry);
                     self.restart_clip_stream();
                 }
-                BgMsg::ClipFrame { bytes } => {
-                    if self.clip_on {
+                BgMsg::ClipFrame { trackhash, bytes } => {
+                    if self.clip_on
+                        && trackhash == self.clip_trackhash
+                        && !self.clip_stream_url.is_empty()
+                    {
                         latest_clip_frame = Some(bytes);
                     }
                 }
@@ -894,9 +897,10 @@ impl App {
         let start_sec = (self.player.position + offset).max(0.0);
         let url = self.clip_stream_url.clone();
         let tx = self.tx.clone();
+        let th = self.clip_trackhash.clone();
         self.clip_last_frame = Instant::now();
         self.clip_streamer = Some(clips::InlineClip::spawn(url, start_sec, 420, 260, move |bytes| {
-            let _ = tx.send(BgMsg::ClipFrame { bytes });
+            let _ = tx.send(BgMsg::ClipFrame { trackhash: th.clone(), bytes });
         }));
     }
 
@@ -3332,6 +3336,16 @@ fn main() -> io::Result<()> {
         app.handle_bg();
         app.poll_mpris();
         app.player.poll(&app.api);
+        if app.clip_on {
+            let cur_hash = app
+                .player
+                .current_track()
+                .map(|t| t.trackhash.as_str())
+                .unwrap_or("");
+            if !cur_hash.is_empty() && cur_hash != app.clip_trackhash {
+                app.start_clip_for_current();
+            }
+        }
         app.sync_mpris();
         app.check_scrobble();
         // Watchdog: if the clip stream stalled or dropped after a few seconds, auto-reconnect at live position!
