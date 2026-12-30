@@ -1,6 +1,7 @@
 mod api;
 mod clips;
 mod config;
+mod discord_rpc;
 mod mpris;
 mod offline_pl;
 mod player;
@@ -103,9 +104,10 @@ enum BgMsg {
     PlaylistTracks { id: String, name: String, tracks: Vec<Track> },
     Search { query: String, tracks: Vec<Track> },
     SearchTop { query: String, res: TopSearchResult },
+    LyricsSearchDone { query: String, tracks: Vec<Track>, cache_updates: Vec<(String, String)> },
     FavToggled { trackhash: String, is_fav: bool },
     Cover { key: String, bytes: Vec<u8> },
-    Lyrics { title: String, synced: bool, lines: Vec<(u64, String)> },
+    Lyrics { trackhash: String, title: String, synced: bool, lines: Vec<(u64, String)> },
     ClipReady { trackhash: String, entry: clips::ClipEntry, stream_url: String },
     ClipResults { trackhash: String, query: String, results: Vec<clips::ClipResult> },
     ClipFrame { trackhash: String, bytes: Vec<u8> },
@@ -121,6 +123,17 @@ enum RowItem {
     Album(Album),
     Artist(Artist),
     Playlist(Playlist),
+}
+
+#[derive(Clone)]
+struct SavedSearch {
+    view: String,
+    title: String,
+    rows: Vec<RowItem>,
+    cursor: Option<usize>,
+    source_tracks: Option<Vec<Track>>,
+    source_view: String,
+    source_title: String,
 }
 
 struct App {
@@ -153,11 +166,21 @@ struct App {
     status_msg: String,
     search_active: bool,
     search_input: String,
+    search_scope_local: bool,
+    search_lyrics: bool,
+    search_source_tracks: Option<Vec<Track>>,
+    search_source_view: String,
+    search_source_title: String,
+    saved_searches: HashMap<String, SavedSearch>,
+    last_nav_section: String,
+    nav_history: Vec<String>,
+    lyrics_cache: HashMap<String, String>,
     sort_modal: Option<usize>,
     playlist_modal: Option<(Track, usize, bool, String)>, // (track, selected_idx, creating_new, new_name)
     help_modal: bool,
     help_scroll: u16,
     lyrics_modal: Option<(String, bool, Vec<(u64, String)>, u16)>, // (title, synced, lines, scroll)
+    lyrics_trackhash: String,
     clip_picker_modal: Option<(String, String, Vec<clips::ClipResult>, usize)>, // (trackhash, query, results, sel)
     clip_url_modal: Option<(String, String)>, // (trackhash, url_input)
     login_modal: Option<(String, String, String, usize)>, // (server_url, user, pass, field_idx)
@@ -178,6 +201,7 @@ struct App {
     scrobbled_key: String,
     last_sync: Instant,
     mpris: Option<mpris::MprisHandle>,
+    discord_rpc: discord_rpc::DiscordRpc,
     should_quit: bool,
 }
 
@@ -223,6 +247,7 @@ impl App {
         };
 
         let theme = get_theme(&cfg.theme);
+        let discord_client_id = cfg.discord_client_id.clone();
         let app = Self {
             cfg,
             theme,
@@ -253,11 +278,21 @@ impl App {
             status_msg: "j/k: Move  Enter/l: Play  Space: Pause  s: Sort  f: Fav  ^l: Lyrics  ?: Help".to_string(),
             search_active: false,
             search_input: String::new(),
+            search_scope_local: true,
+            search_lyrics: false,
+            search_source_tracks: None,
+            search_source_view: String::new(),
+            search_source_title: String::new(),
+            saved_searches: HashMap::new(),
+            last_nav_section: "favorites".to_string(),
+            nav_history: Vec::new(),
+            lyrics_cache: HashMap::new(),
             sort_modal: None,
             playlist_modal: None,
             help_modal: false,
             help_scroll: 0,
             lyrics_modal: None,
+            lyrics_trackhash: String::new(),
             clip_picker_modal: None,
             clip_url_modal: None,
             login_modal: None,
@@ -278,6 +313,7 @@ impl App {
             scrobbled_key: String::new(),
             last_sync: Instant::now(),
             mpris: mpris::MprisHandle::start(),
+            discord_rpc: discord_rpc::DiscordRpc::new(discord_client_id),
             should_quit: false,
         };
         app.spawn_auth_check();
@@ -417,6 +453,13 @@ impl App {
         if let Some(h) = self.mpris.as_mut() {
             h.update(st);
         }
+        self.discord_rpc.update(
+            track,
+            self.player.playing,
+            self.player.paused,
+            self.player.position,
+            self.player.duration,
+        );
     }
 
     fn ensure_album_cover(&mut self, album: &Album) {
@@ -433,6 +476,25 @@ impl App {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             if let Some(bytes) = api.fetch_cover(&img_name) {
+                let _ = tx.send(BgMsg::Cover { key, bytes });
+            }
+        });
+    }
+
+    fn ensure_artist_cover(&mut self, artisthash: &str) {
+        if artisthash.is_empty() {
+            return;
+        }
+        let key = format!("artist:{artisthash}");
+        if self.cover_cache.contains_key(&key) || self.cover_requested.contains(&key) {
+            return;
+        }
+        self.cover_requested.push(key.clone());
+        let api = self.api.clone();
+        let ah = artisthash.to_string();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            if let Some(bytes) = api.fetch_artist_image(&ah) {
                 let _ = tx.send(BgMsg::Cover { key, bytes });
             }
         });
@@ -522,6 +584,46 @@ impl App {
     }
 
     fn spawn_load_view(&mut self, view: &str) {
+        self.spawn_load_view_inner(view, true);
+    }
+
+    fn spawn_load_view_inner(&mut self, view: &str, record_history: bool) {
+        if record_history && !self.last_nav_section.is_empty() && self.last_nav_section != view {
+            if self.nav_history.last().map(|s| s.as_str()) != Some(self.last_nav_section.as_str()) {
+                self.nav_history.push(self.last_nav_section.clone());
+                if self.nav_history.len() > 32 {
+                    self.nav_history.remove(0);
+                }
+            }
+        }
+        // Save active search results under the section they belong to
+        if matches!(self.view.as_str(), "search" | "search_local") && view != self.last_nav_section {
+            self.saved_searches.insert(
+                self.last_nav_section.clone(),
+                SavedSearch {
+                    view: self.view.clone(),
+                    title: self.title.clone(),
+                    rows: self.rows.clone(),
+                    cursor: self.table_state.selected(),
+                    source_tracks: self.search_source_tracks.clone(),
+                    source_view: self.search_source_view.clone(),
+                    source_title: self.search_source_title.clone(),
+                },
+            );
+        }
+        // Restore saved search when returning to a section that has one
+        if let Some(saved) = self.saved_searches.get(view).cloned() {
+            self.last_nav_section = view.to_string();
+            self.view = saved.view;
+            self.title = saved.title;
+            self.rows = saved.rows;
+            self.table_state.select(saved.cursor);
+            self.search_source_tracks = saved.source_tracks;
+            self.search_source_view = saved.source_view;
+            self.search_source_title = saved.source_title;
+            return;
+        }
+        self.last_nav_section = view.to_string();
         self.view = view.to_string();
         if view == "queue" {
             self.render_queue();
@@ -762,6 +864,10 @@ impl App {
                     }
                 }
                 BgMsg::ArtistPage(page) => {
+                    self.ensure_artist_cover(&page.artist.artisthash);
+                    if let Some(first_alb) = page.albums.first() {
+                        self.ensure_album_cover(first_alb);
+                    }
                     self.view = "artist_detail".to_string();
                     self.artist_tab = 0;
                     self.artist_page = Some(page);
@@ -786,7 +892,30 @@ impl App {
                     self.view = "search".to_string();
                     self.set_tracks_rows(&format!("Search \"{query}\" ({})", tracks.len()), tracks, true);
                 }
+                BgMsg::LyricsSearchDone { query, tracks, cache_updates } => {
+                    for (k, v) in cache_updates {
+                        self.lyrics_cache.insert(k, v);
+                    }
+                    let count = tracks.len();
+                    let label = if self.search_scope_local {
+                        "󰎈 Lyrics (this list)"
+                    } else {
+                        "󰎈 Lyrics (library)"
+                    };
+                    self.view = if self.search_scope_local {
+                        "search_local".to_string()
+                    } else {
+                        "search".to_string()
+                    };
+                    self.set_tracks_rows(&format!("{label} · \"{query}\" ({count})"), tracks, true);
+                    self.status_msg = format!("Found {count} track(s) matching lyrics \"{query}\"");
+                }
                 BgMsg::SearchTop { query, res } => {
+                    if let Some(first_art) = res.artists.first() {
+                        self.ensure_artist_cover(&first_art.artisthash);
+                    } else if let Some(first_alb) = res.albums.first() {
+                        self.ensure_album_cover(first_alb);
+                    }
                     self.view = "search".to_string();
                     let mut items = vec![RowItem::Back];
                     items.extend(res.artists.into_iter().map(RowItem::Artist));
@@ -795,7 +924,11 @@ impl App {
                     let count = items.len().saturating_sub(1);
                     self.title = format!("Search \"{query}\" ({count})");
                     self.rows = items;
-                    self.reset_cursor();
+                    if self.rows.len() > 1 {
+                        self.table_state.select(Some(1));
+                    } else {
+                        self.reset_cursor();
+                    }
                 }
                 BgMsg::FavToggled { trackhash, is_fav } => {
                     for row in &mut self.rows {
@@ -817,7 +950,15 @@ impl App {
                         self.cover_cache.insert(key, proto);
                     }
                 }
-                BgMsg::Lyrics { title, synced, lines } => {
+                BgMsg::Lyrics { trackhash, title, synced, lines } => {
+                    if trackhash != self.lyrics_trackhash {
+                        continue;
+                    }
+                    self.status_msg = if synced {
+                        format!("Synced lyrics: {title}")
+                    } else {
+                        format!("Lyrics: {title}")
+                    };
                     self.lyrics_modal = Some((title, synced, lines, 0));
                 }
                 BgMsg::ClipResults { trackhash, query, results } => {
@@ -882,6 +1023,42 @@ impl App {
                 self.clip_frame = Some(self.picker.new_resize_protocol(dyn_img));
             }
         }
+    }
+
+    fn spawn_lyrics_fetch(&mut self) {
+        let Some(track) = self.player.current_track().cloned() else {
+            return;
+        };
+        self.lyrics_trackhash = track.trackhash.clone();
+        let title = format!("{} — {}", track.title, track.artists);
+        self.lyrics_modal = Some((
+            title.clone(),
+            false,
+            vec![(0, "Loading lyrics…".to_string())],
+            0,
+        ));
+        let api = self.api.clone();
+        let tx = self.tx.clone();
+        self.status_msg = "Loading lyrics…".to_string();
+        std::thread::spawn(move || match api.fetch_lyrics_synced(&track) {
+            Ok((synced, lines)) => {
+                let _ = tx.send(BgMsg::Lyrics {
+                    trackhash: track.trackhash,
+                    title,
+                    synced,
+                    lines,
+                });
+            }
+            Err(e) => {
+                let _ = tx.send(BgMsg::Lyrics {
+                    trackhash: track.trackhash,
+                    title,
+                    synced: false,
+                    lines: vec![(0, format!("No lyrics found ({e})"))],
+                });
+                let _ = tx.send(BgMsg::Status(format!("Lyrics: {e}")));
+            }
+        });
     }
 
     fn stop_clip_stream(&mut self) {
@@ -1287,8 +1464,38 @@ Playback & Library
                 self.spawn_load_view("artists");
             }
             "playlist_detail" => self.spawn_load_view("playlists"),
-            "search" => self.spawn_load_view("favorites"),
-            _ => {}
+            "search" => {
+                self.saved_searches.remove(&self.last_nav_section);
+                let target = if self.last_nav_section.is_empty() {
+                    "favorites".to_string()
+                } else {
+                    self.last_nav_section.clone()
+                };
+                self.spawn_load_view(&target);
+            }
+            "search_local" => {
+                self.saved_searches.remove(&self.last_nav_section);
+                if let Some(full) = self.search_source_tracks.take() {
+                    let prev_view = std::mem::take(&mut self.search_source_view);
+                    let prev_title = std::mem::take(&mut self.search_source_title);
+                    let has_back = matches!(
+                        prev_view.as_str(),
+                        "playlist_detail" | "album_detail" | "artist_detail"
+                    );
+                    self.view = prev_view;
+                    self.set_tracks_rows(&prev_title, full, has_back);
+                } else {
+                    self.spawn_load_view_inner("favorites", false);
+                }
+            }
+            _ => {
+                if let Some(prev) = self.nav_history.pop() {
+                    if let Some(nav_i) = NAV_ITEMS.iter().position(|(id, _)| *id == prev.as_str()) {
+                        self.nav_state.select(Some(nav_i));
+                    }
+                    self.spawn_load_view_inner(&prev, false);
+                }
+            }
         }
     }
 
@@ -1334,6 +1541,16 @@ Playback & Library
                     self.player.jump_to(idx, &self.api);
                     self.ensure_cover(&t_clone);
                     self.status_msg = format!("Playing: {} — {}", t_clone.title, t_clone.artists);
+                } else if self.view == "search_local" {
+                    if let Some(full) = self.search_source_tracks.clone() {
+                        let start = full
+                            .iter()
+                            .position(|x| x.trackhash == t.trackhash)
+                            .unwrap_or(0);
+                        self.player.play_queue(full, start, &self.api);
+                        self.ensure_cover(&t_clone);
+                        self.status_msg = format!("Playing: {} — {}", t_clone.title, t_clone.artists);
+                    }
                 } else {
                     let tracks: Vec<Track> = self
                         .rows
@@ -1408,6 +1625,124 @@ Playback & Library
             return;
         }
         let ql = q.to_lowercase();
+
+        // Snapshot current track list when searching in "This list" scope
+        let pool: Vec<Track> = if self.search_scope_local {
+            let full = if self.view == "search_local" {
+                self.search_source_tracks.clone().unwrap_or_default()
+            } else {
+                let tracks: Vec<Track> = self
+                    .rows
+                    .iter()
+                    .filter_map(|r| {
+                        if let RowItem::Track(tr) = r {
+                            Some(tr.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                self.search_source_view = self.view.clone();
+                self.search_source_title = self.title.clone();
+                self.search_source_tracks = Some(tracks.clone());
+                tracks
+            };
+            full
+        } else {
+            self.search_source_tracks = None;
+            self.search_source_view.clear();
+            self.search_source_title.clear();
+            self.cache.favorites.clone()
+        };
+
+        // Lyrics search mode (works in both "This list" and "Everywhere")
+        if self.search_lyrics {
+            let api = self.api.clone();
+            let tx = self.tx.clone();
+            let cached = self.lyrics_cache.clone();
+            let q_clone = q.clone();
+            let ql_clone = ql.clone();
+            let scope_label = if self.search_scope_local { "this list" } else { "favorites" };
+            self.status_msg = format!("Searching lyrics in {scope_label} ({} tracks)…", pool.len());
+            std::thread::spawn(move || {
+                let mut hits: Vec<Track> = Vec::new();
+                let mut updates: Vec<(String, String)> = Vec::new();
+                let mut missing: Vec<Track> = Vec::new();
+                for t in pool {
+                    if let Some(txt) = cached.get(&t.trackhash) {
+                        if txt.contains(&ql_clone) {
+                            hits.push(t);
+                        }
+                    } else {
+                        missing.push(t);
+                    }
+                }
+                if !missing.is_empty() {
+                    let chunk_size = (missing.len() + 5) / 6;
+                    let mut handles = Vec::new();
+                    for chunk in missing.chunks(chunk_size.max(1)) {
+                        let c = chunk.to_vec();
+                        let a = api.clone();
+                        let ql_t = ql_clone.clone();
+                        handles.push(std::thread::spawn(move || {
+                            let mut h = Vec::new();
+                            let mut u = Vec::new();
+                            for t in c {
+                                if let Ok((_synced, lines)) = a.fetch_lyrics_synced(&t) {
+                                    let joined = lines
+                                        .into_iter()
+                                        .map(|(_, s)| s)
+                                        .collect::<Vec<_>>()
+                                        .join("\n")
+                                        .to_lowercase();
+                                    if joined.contains(&ql_t) {
+                                        h.push(t.clone());
+                                    }
+                                    u.push((t.trackhash, joined));
+                                } else {
+                                    u.push((t.trackhash, String::new()));
+                                }
+                            }
+                            (h, u)
+                        }));
+                    }
+                    for h in handles {
+                        if let Ok((mut ch, mut cu)) = h.join() {
+                            hits.append(&mut ch);
+                            updates.append(&mut cu);
+                        }
+                    }
+                }
+                let _ = tx.send(BgMsg::LyricsSearchDone {
+                    query: q_clone,
+                    tracks: hits,
+                    cache_updates: updates,
+                });
+            });
+            return;
+        }
+
+        if self.search_scope_local {
+            let hits: Vec<Track> = pool
+                .into_iter()
+                .filter(|t| {
+                    t.title.to_lowercase().contains(&ql)
+                        || t.artists.to_lowercase().contains(&ql)
+                        || t.album.to_lowercase().contains(&ql)
+                })
+                .collect();
+            self.view = "search_local".to_string();
+            let prefix = if self.search_source_view == "favorites" {
+                "󰋑 Favorites"
+            } else if self.search_source_view == "home" {
+                "󰋜 Home"
+            } else {
+                "Filter"
+            };
+            self.set_tracks_rows(&format!("{prefix} · \"{q}\" ({})", hits.len()), hits, true);
+            self.status_msg = "Enter: Play in full queue  ·  Backspace: Back to list".to_string();
+            return;
+        }
         let local_hits: Vec<Track> = self
             .cache
             .favorites
@@ -1753,27 +2088,53 @@ Playback & Library
                 KeyCode::Char('l') if mods.contains(KeyModifiers::CONTROL) => self.lyrics_modal = None,
                 KeyCode::Char('j') | KeyCode::Down => *scroll = scroll.saturating_add(1),
                 KeyCode::Char('k') | KeyCode::Up => *scroll = scroll.saturating_sub(1),
+                KeyCode::Char(' ') => {
+                    self.player.toggle_pause(&self.api);
+                    if self.clip_on {
+                        if self.player.paused {
+                            self.stop_clip_stream();
+                        } else {
+                            self.restart_clip_stream();
+                        }
+                    }
+                }
+                KeyCode::Char('[') => self.player.seek(-10.0),
+                KeyCode::Char(']') => self.player.seek(10.0),
+                KeyCode::Char('-') => {
+                    self.player.set_volume(self.player.volume - 5);
+                    self.cfg.volume = self.player.volume;
+                    self.cfg.save();
+                }
+                KeyCode::Char('+') | KeyCode::Char('=') => {
+                    self.player.set_volume(self.player.volume + 5);
+                    self.cfg.volume = self.player.volume;
+                    self.cfg.save();
+                }
+                KeyCode::Char('z') => {
+                    let s = self.player.toggle_shuffle();
+                    self.cfg.shuffle = s;
+                    self.cfg.save();
+                }
+                KeyCode::Char('r') => {
+                    let r = self.player.cycle_repeat();
+                    self.cfg.repeat = r;
+                    self.cfg.save();
+                }
+                KeyCode::Char('n') => {
+                    self.player.next_track(&self.api);
+                    if self.clip_on {
+                        self.start_clip_for_current();
+                    }
+                    self.spawn_lyrics_fetch();
+                }
+                KeyCode::Char('p') => {
+                    self.player.prev_track(&self.api);
+                    if self.clip_on {
+                        self.start_clip_for_current();
+                    }
+                    self.spawn_lyrics_fetch();
+                }
                 _ => {}
-            }
-            return;
-        }
-        if mods.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('l') {
-            if let Some(track) = self.player.current_track().cloned() {
-                let api = self.api.clone();
-                let tx = self.tx.clone();
-                self.status_msg = "Loading lyrics…".to_string();
-                std::thread::spawn(move || match api.fetch_lyrics_synced(&track) {
-                    Ok((synced, lines)) => {
-                        let _ = tx.send(BgMsg::Lyrics {
-                            title: format!("{} — {}", track.title, track.artists),
-                            synced,
-                            lines,
-                        });
-                    }
-                    Err(e) => {
-                        let _ = tx.send(BgMsg::Status(format!("Lyrics: {e}")));
-                    }
-                });
             }
             return;
         }
@@ -1782,6 +2143,12 @@ Playback & Library
                 KeyCode::Esc => {
                     self.search_active = false;
                     self.search_input.clear();
+                }
+                KeyCode::Tab => {
+                    self.search_scope_local = !self.search_scope_local;
+                }
+                KeyCode::Char('l') if mods.contains(KeyModifiers::CONTROL) => {
+                    self.search_lyrics = !self.search_lyrics;
                 }
                 KeyCode::Enter => {
                     let q = self.search_input.clone();
@@ -1792,9 +2159,15 @@ Playback & Library
                 KeyCode::Backspace => {
                     self.search_input.pop();
                 }
-                KeyCode::Char(c) => self.search_input.push(c),
+                KeyCode::Char(c) if !mods.contains(KeyModifiers::CONTROL) => {
+                    self.search_input.push(c);
+                }
                 _ => {}
             }
+            return;
+        }
+        if mods.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('l') {
+            self.spawn_lyrics_fetch();
             return;
         }
         if let Some(mut cmd) = self.vim_cmd.take() {
@@ -2041,7 +2414,7 @@ Playback & Library
                     }
                 }
             }
-            KeyCode::Backspace => self.go_back(),
+            KeyCode::Backspace | KeyCode::Char('H') => self.go_back(),
             KeyCode::Char('o') if mods.contains(KeyModifiers::CONTROL) => self.go_back(),
             KeyCode::Char('J') if self.view == "queue" && !self.focus_sidebar => {
                 if let Some(idx) = self.table_state.selected() {
@@ -2268,6 +2641,10 @@ Playback & Library
             KeyCode::Char('/') => {
                 self.search_active = true;
                 self.search_input.clear();
+                self.search_scope_local = matches!(
+                    self.view.as_str(),
+                    "favorites" | "playlist_detail" | "album_detail" | "search_local"
+                );
             }
             KeyCode::Char('1') => {
                 self.nav_state.select(Some(0));
@@ -2338,7 +2715,7 @@ Playback & Library
         }
 
         if let Some((ref ltitle, synced, ref lines, scroll)) = self.lyrics_modal {
-            self.draw_lyrics_modal(frame, area, ltitle, synced, lines, scroll);
+            self.draw_lyrics_modal(frame, main_area, ltitle, synced, lines, scroll);
         }
         if let Some((_, ref query, ref results, sel)) = self.clip_picker_modal {
             self.draw_clip_picker_modal(frame, area, query, results, sel);
@@ -2474,7 +2851,9 @@ Playback & Library
             self.draw_album_grid(frame, body_area);
             if !tiny {
                 let status_text = if self.search_active {
-                    format!(" /{}", self.search_input)
+                    let scope = if self.search_scope_local { "This list" } else { "Everywhere" };
+                    let lyr = if self.search_lyrics { "ON" } else { "off" };
+                    format!(" /{}   [Tab] {scope}   [^l] Lyrics: {lyr}", self.search_input)
                 } else {
                     format!("  {} albums  •  hjkl: Move  Enter: Open  v: List view", self.rows.len())
                 };
@@ -2538,6 +2917,197 @@ Playback & Library
                     )),
                 ]);
                 frame.render_widget(info, hero_cols[1]);
+                parts[1]
+            } else {
+                body_area
+            }
+        } else if self.view == "artist_detail" && !tiny && body_area.height >= 12 {
+            if let Some(page) = self.artist_page.clone() {
+                let hero_h = 6u16;
+                let parts = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Length(hero_h), Constraint::Min(1)])
+                    .split(body_area);
+                let hero_cols = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Length(14), Constraint::Min(1)])
+                    .split(parts[0]);
+                let art_rect = Rect::new(
+                    hero_cols[0].x + 1,
+                    hero_cols[0].y,
+                    hero_cols[0].width.saturating_sub(2),
+                    hero_cols[0].height.saturating_sub(1),
+                );
+                let artist_key = format!("artist:{}", page.artist.artisthash);
+                let alb_key = page
+                    .albums
+                    .first()
+                    .map(|a| a.albumhash.clone())
+                    .filter(|k| !k.is_empty())
+                    .unwrap_or_default();
+                let cover_key = if self.cover_cache.contains_key(&artist_key) {
+                    artist_key
+                } else {
+                    alb_key
+                };
+                if let Some(proto) = self.cover_cache.get_mut(&cover_key) {
+                    let img_w = StatefulImage::default();
+                    frame.render_stateful_widget(img_w, art_rect, proto);
+                } else {
+                    let placeholder = Paragraph::new("󰠃")
+                        .alignment(Alignment::Center)
+                        .style(Style::default().fg(self.theme.accent));
+                    frame.render_widget(placeholder, art_rect);
+                }
+                let tab_names = ["Songs", "Albums", "Singles & EPs"];
+                let mut tab_spans: Vec<Span> = Vec::new();
+                for (ti, name) in tab_names.iter().enumerate() {
+                    if ti > 0 {
+                        tab_spans.push(Span::raw("  "));
+                    }
+                    if ti == self.artist_tab % 3 {
+                        tab_spans.push(Span::styled(
+                            format!(" {name} "),
+                            Style::default()
+                                .fg(self.theme.fg_bright)
+                                .bg(self.theme.subtle_sel)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                    } else {
+                        tab_spans.push(Span::styled(
+                            format!(" {name} "),
+                            Style::default().fg(self.theme.dim),
+                        ));
+                    }
+                }
+                let info = Paragraph::new(vec![
+                    Line::from(Span::styled(
+                        "ARTIST",
+                        Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(Span::styled(
+                        page.artist.name.clone(),
+                        Style::default().fg(self.theme.fg_bright).add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(Span::styled(
+                        format!(
+                            "{} songs · {} albums · {} singles",
+                            page.tracks.len(),
+                            page.albums.len(),
+                            page.singles.len()
+                        ),
+                        Style::default().fg(self.theme.muted),
+                    )),
+                    Line::from(tab_spans),
+                    Line::from(Span::styled(
+                        "v: Switch tab · Enter: Play/Open · Backspace/^o: Back",
+                        Style::default().fg(self.theme.dim),
+                    )),
+                ]);
+                frame.render_widget(info, hero_cols[1]);
+                parts[1]
+            } else {
+                body_area
+            }
+        } else if self.view == "search" && !tiny && body_area.height >= 12 {
+            let best = self.rows.iter().find(|r| !matches!(r, RowItem::Back)).cloned();
+            if let Some(best_item) = best {
+                let hero_h = 5u16;
+                let parts = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Length(hero_h), Constraint::Min(1)])
+                    .split(body_area);
+                let (badge, name, sub, cover_key) = match best_item {
+                    RowItem::Artist(a) => (
+                        "BEST RESULT · ARTIST",
+                        a.name,
+                        if a.trackcount > 0 || a.albumcount > 0 {
+                            format!("{} songs · {} albums", a.trackcount, a.albumcount)
+                        } else {
+                            "Artist".to_string()
+                        },
+                        format!("artist:{}", a.artisthash),
+                    ),
+                    RowItem::Album(a) => (
+                        "BEST RESULT · ALBUM",
+                        a.title,
+                        if a.trackcount > 0 {
+                            format!("{} · {} tracks", a.artists, a.trackcount)
+                        } else {
+                            a.artists
+                        },
+                        a.albumhash,
+                    ),
+                    RowItem::Track(t) => (
+                        "BEST RESULT · TRACK",
+                        t.title,
+                        format!("{} · {}", t.artists, t.album),
+                        t.trackhash,
+                    ),
+                    RowItem::Playlist(p) => (
+                        "BEST RESULT · PLAYLIST",
+                        p.name,
+                        format!("{} tracks", p.count),
+                        String::new(),
+                    ),
+                    RowItem::Back => unreachable!(),
+                };
+                let best_focused = !self.focus_sidebar
+                    && self
+                        .table_state
+                        .selected()
+                        .and_then(|idx| self.rows.get(idx))
+                        .map(|r| !matches!(r, RowItem::Back))
+                        .unwrap_or(false)
+                    && self.table_state.selected() == Some(1);
+                let border_color = if best_focused {
+                    self.theme.accent
+                } else {
+                    self.theme.border
+                };
+                let mut card = Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(if best_focused { BorderType::Thick } else { BorderType::Rounded })
+                    .border_style(Style::default().fg(border_color));
+                if best_focused {
+                    card = card.style(Style::default().bg(self.theme.subtle_sel));
+                }
+                let inner = card.inner(parts[0]);
+                frame.render_widget(card, parts[0]);
+                let cols = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Length(8), Constraint::Min(1)])
+                    .split(inner);
+                if let Some(proto) = self.cover_cache.get_mut(&cover_key) {
+                    let img_w = StatefulImage::default();
+                    frame.render_stateful_widget(img_w, cols[0], proto);
+                } else {
+                    let glyph = if badge.contains("ARTIST") {
+                        "󰠃"
+                    } else if badge.contains("ALBUM") {
+                        "󰀥"
+                    } else {
+                        "󰎈"
+                    };
+                    frame.render_widget(
+                        Paragraph::new(glyph)
+                            .alignment(Alignment::Center)
+                            .style(Style::default().fg(self.theme.accent)),
+                        cols[0],
+                    );
+                }
+                let info = Paragraph::new(vec![
+                    Line::from(Span::styled(
+                        badge,
+                        Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(Span::styled(
+                        name,
+                        Style::default().fg(self.theme.fg_bright).add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(Span::styled(sub, Style::default().fg(self.theme.muted))),
+                ]);
+                frame.render_widget(info, cols[1]);
                 parts[1]
             } else {
                 body_area
@@ -2628,13 +3198,13 @@ Playback & Library
                     Cell::from("󰀥").style(Style::default().fg(self.theme.accent)),
                     Cell::from(a.title.clone()).style(Style::default().fg(self.theme.fg)),
                     Cell::from(a.artists.clone()).style(Style::default().fg(self.theme.muted)),
-                    Cell::from(format!("{} trk", a.trackcount)).style(Style::default().fg(self.theme.dim)),
+                    Cell::from(if a.trackcount > 0 { format!("{} trk", a.trackcount) } else { String::new() }).style(Style::default().fg(self.theme.dim)),
                     Cell::from(""),
                 ]),
                 RowItem::Artist(a) => Row::new(vec![
                     Cell::from("󰠃").style(Style::default().fg(self.theme.accent)),
                     Cell::from(a.name.clone()).style(Style::default().fg(self.theme.fg)),
-                    Cell::from(format!("{} songs · {} alb", a.trackcount, a.albumcount))
+                    Cell::from(if a.trackcount > 0 || a.albumcount > 0 { format!("{} songs · {} alb", a.trackcount, a.albumcount) } else { "Artist".to_string() })
                         .style(Style::default().fg(self.theme.muted)),
                     Cell::from(""),
                     Cell::from(""),
@@ -2668,20 +3238,29 @@ Playback & Library
         }
         .style(Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD));
 
+        let hide_row_hl = self.view == "search"
+            && !self.focus_sidebar
+            && self.table_state.selected() == Some(1)
+            && self.rows.get(1).map(|r| !matches!(r, RowItem::Back)).unwrap_or(false);
+        let hl_style = if hide_row_hl {
+            Style::default()
+        } else {
+            Style::default()
+                .bg(if self.focus_sidebar { self.theme.subtle_sel } else { self.theme.sel })
+                .fg(self.theme.fg_bright)
+                .add_modifier(Modifier::BOLD)
+        };
         let table = Table::new(table_rows, widths)
             .header(header)
-            .row_highlight_style(
-                Style::default()
-                    .bg(if self.focus_sidebar { self.theme.subtle_sel } else { self.theme.sel })
-                    .fg(self.theme.fg_bright)
-                    .add_modifier(Modifier::BOLD),
-            )
+            .row_highlight_style(hl_style)
             .column_spacing(1);
         frame.render_stateful_widget(table, table_area, &mut self.table_state);
 
         if !tiny {
             let status_text = if self.search_active {
-                format!(" /{}", self.search_input)
+                let scope = if self.search_scope_local { "This list" } else { "Everywhere" };
+                let lyr = if self.search_lyrics { "ON" } else { "off" };
+                format!(" /{}   [Tab] {scope}   [^l] Lyrics: {lyr}", self.search_input)
             } else {
                 format!("  {}", self.status_msg)
             };
@@ -2703,7 +3282,9 @@ Playback & Library
         } else if usable_w < 68 {
             (3usize, ((usable_w - 2) / 3).min(22) as u16)
         } else {
-            (4usize, ((usable_w - 3) / 4).min(24) as u16)
+            let cols = (usable_w / 22).max(4);
+            let card_w = ((usable_w.saturating_sub(cols - 1)) / cols).clamp(18, 28) as u16;
+            (cols, card_w)
         };
         self.album_grid_cols = cols;
         // Aim to show at least 2 rows cleanly without wasting the bottom half.
@@ -3029,8 +3610,8 @@ Playback & Library
         lines: &[(u64, String)],
         scroll: u16,
     ) {
-        let w = (area.width * 7 / 10).max(32).min(area.width.saturating_sub(2));
-        let h = (area.height * 7 / 10).max(10).min(area.height.saturating_sub(2));
+        let w = (area.width.saturating_sub(4)).clamp(36, 92).min(area.width);
+        let h = (area.height.saturating_sub(2)).max(10).min(area.height);
         let popup = Rect::new(
             area.x + (area.width.saturating_sub(w)) / 2,
             area.y + (area.height.saturating_sub(h)) / 2,
@@ -3044,31 +3625,115 @@ Playback & Library
         } else {
             None
         };
-        let rendered_lines: Vec<Line> = lines
-            .iter()
-            .enumerate()
-            .map(|(i, (_, text))| {
-                if active_idx == Some(i) {
-                    Line::from(Span::styled(
-                        format!("▸ {text}"),
-                        Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD),
-                    ))
+        let inner_w = w.saturating_sub(8).max(1) as usize;
+        let word_wrap_rows = |s: &str| -> u16 {
+            let mut rows: u16 = 1;
+            let mut col: usize = 0;
+            for word in s.split_whitespace() {
+                let wl = word.chars().count();
+                if col == 0 {
+                    if wl > inner_w {
+                        rows = rows.saturating_add(((wl - 1) / inner_w) as u16);
+                        col = wl % inner_w;
+                        if col == 0 {
+                            col = inner_w;
+                        }
+                    } else {
+                        col = wl;
+                    }
+                } else if col + 1 + wl <= inner_w {
+                    col += 1 + wl;
                 } else {
-                    Line::from(Span::styled(text.clone(), Style::default().fg(self.theme.fg)))
+                    rows = rows.saturating_add(1);
+                    if wl > inner_w {
+                        rows = rows.saturating_add(((wl - 1) / inner_w) as u16);
+                        col = wl % inner_w;
+                        if col == 0 {
+                            col = inner_w;
+                        }
+                    } else {
+                        col = wl;
+                    }
                 }
-            })
-            .collect();
-        let eff_scroll = if let Some(ai) = active_idx {
-            (ai as u16).saturating_sub(h / 2)
+            }
+            rows
+        };
+        let mut rendered_lines: Vec<Line> = Vec::with_capacity(lines.len() * 2);
+        let mut visual_row: u16 = 0;
+        let mut prev_visual_row: Option<u16> = None;
+        let mut active_visual_row: Option<u16> = None;
+        for (i, (_, text)) in lines.iter().enumerate() {
+            if text.trim().is_empty() {
+                rendered_lines.push(Line::from(""));
+                visual_row = visual_row.saturating_add(1);
+                continue;
+            }
+            let wrapped = word_wrap_rows(text);
+            if let Some(ai) = active_idx {
+                if i + 1 == ai {
+                    prev_visual_row = Some(visual_row);
+                }
+                if i == ai {
+                    active_visual_row = Some(visual_row);
+                    rendered_lines.push(Line::from(Span::styled(
+                        text.clone(),
+                        Style::default()
+                            .fg(self.theme.fg_bright)
+                            .add_modifier(Modifier::BOLD),
+                    )));
+                } else if i + 1 == ai || i == ai + 1 {
+                    rendered_lines.push(Line::from(Span::styled(
+                        text.clone(),
+                        Style::default().fg(self.theme.fg),
+                    )));
+                } else if i > ai {
+                    rendered_lines.push(Line::from(Span::styled(
+                        text.clone(),
+                        Style::default().fg(self.theme.muted),
+                    )));
+                } else {
+                    rendered_lines.push(Line::from(Span::styled(
+                        text.clone(),
+                        Style::default().fg(self.theme.dim),
+                    )));
+                }
+            } else {
+                rendered_lines.push(Line::from(Span::styled(
+                    text.clone(),
+                    Style::default().fg(self.theme.fg),
+                )));
+                rendered_lines.push(Line::from(""));
+                visual_row = visual_row.saturating_add(1);
+            }
+            visual_row = visual_row.saturating_add(wrapped);
+        }
+        let eff_scroll = if let Some(pr) = prev_visual_row {
+            pr
+        } else if let Some(ar) = active_visual_row {
+            ar
         } else {
             scroll
         };
         let p = Paragraph::new(rendered_lines)
+            .alignment(Alignment::Center)
             .wrap(Wrap { trim: false })
             .scroll((eff_scroll, 0))
             .block(
                 Block::default()
-                    .title(format!(" {title} (Esc/q/^l: close) "))
+                    .title(Line::from(Span::styled(
+                        format!(" 󰎈 {title} "),
+                        Style::default()
+                            .fg(self.theme.fg_bright)
+                            .add_modifier(Modifier::BOLD),
+                    )))
+                    .title_bottom(
+                        Line::from(Span::styled(
+                            " Space: Play/Pause · j/k: scroll · Esc/q/^l: close ",
+                            Style::default().fg(self.theme.dim),
+                        ))
+                        .alignment(Alignment::Center),
+                    )
+                    .padding(ratatui::widgets::Padding::new(3, 3, 1, 1))
                     .borders(Borders::ALL)
                     .border_type(BorderType::Rounded)
                     .border_style(Style::default().fg(self.theme.accent)),
@@ -3371,6 +4036,16 @@ fn main() -> io::Result<()> {
                 .unwrap_or("");
             if !cur_hash.is_empty() && cur_hash != app.clip_trackhash {
                 app.start_clip_for_current();
+            }
+        }
+        if app.lyrics_modal.is_some() {
+            let cur_hash = app
+                .player
+                .current_track()
+                .map(|t| t.trackhash.as_str())
+                .unwrap_or("");
+            if !cur_hash.is_empty() && cur_hash != app.lyrics_trackhash {
+                app.spawn_lyrics_fetch();
             }
         }
         app.sync_mpris();

@@ -403,6 +403,28 @@ impl ApiClient {
         None
     }
 
+    pub fn fetch_artist_image(&self, artisthash: &str) -> Option<Vec<u8>> {
+        if self.base_url.is_empty() || artisthash.is_empty() {
+            return None;
+        }
+        let auth = format!("Bearer {}", self.token);
+        for ep in [
+            format!("/img/artist/medium/{artisthash}.webp"),
+            format!("/img/artist/{artisthash}.webp"),
+            format!("/img/artist/medium/{artisthash}.jpg"),
+        ] {
+            let url = format!("{}{ep}", self.base_url);
+            if let Ok(resp) = self.agent(6).get(&url).set("Authorization", &auth).call() {
+                let mut bytes = Vec::new();
+                use std::io::Read;
+                if resp.into_reader().read_to_end(&mut bytes).is_ok() && !bytes.is_empty() {
+                    return Some(bytes);
+                }
+            }
+        }
+        None
+    }
+
     pub fn download_track(&self, track: &Track, local_music_dir: &str) -> Result<String, String> {
         let base = crate::config::expand_tilde(local_music_dir);
         let rel = track

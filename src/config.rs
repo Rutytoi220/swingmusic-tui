@@ -111,6 +111,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub navidrome: Option<SubsonicConfig>,
     #[serde(default)]
+    pub discord_client_id: String,
+    #[serde(default)]
     pub scrobblers: Vec<ScrobblerConfig>,
 }
 
@@ -131,6 +133,7 @@ impl Default for AppConfig {
             theme: default_theme(),
             subsonic: None,
             navidrome: None,
+            discord_client_id: String::new(),
             scrobblers: Vec::new(),
         }
     }
