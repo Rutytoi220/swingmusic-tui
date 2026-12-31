@@ -5,8 +5,10 @@ mod discord_rpc;
 mod mpris;
 mod offline_pl;
 mod player;
+mod popularity;
 mod scrobble;
 mod subsonic;
+mod sync;
 mod theme;
 
 use api::{ApiClient, ArtistPage, TopSearchResult};
@@ -38,8 +40,9 @@ use std::io;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-const NAV_ITEMS: [(&str, &str); 6] = [
+const NAV_ITEMS: [(&str, &str); 7] = [
     ("home", "󰋜 Home"),
+    ("popular", "󰈸 Top Popular"),
     ("favorites", "󰋑 Favorites"),
     ("albums", "󰀥 Albums"),
     ("artists", "󰠃 Artists"),
@@ -47,8 +50,10 @@ const NAV_ITEMS: [(&str, &str); 6] = [
     ("queue", "󰎈 Queue"),
 ];
 
-const SORT_MODES: [&str; 18] = [
+const SORT_MODES: [&str; 20] = [
+    "relevance",
     "popularity",
+    "popularity_asc",
     "newest",
     "oldest",
     "release_desc",
@@ -70,7 +75,9 @@ const SORT_MODES: [&str; 18] = [
 
 fn sort_label(mode: &str) -> &'static str {
     match mode {
-        "popularity" => "Popularity",
+        "relevance" => "Relevance",
+        "popularity" => "Popularity ↓ (Most)",
+        "popularity_asc" => "Popularity ↑ (Least)",
         "newest" => "Newest → Oldest",
         "oldest" => "Oldest → Newest",
         "release_desc" => "Release Date ↓",
@@ -104,6 +111,8 @@ enum BgMsg {
     PlaylistTracks { id: String, name: String, tracks: Vec<Track> },
     Search { query: String, tracks: Vec<Track> },
     SearchTop { query: String, res: TopSearchResult },
+    YtPopularity { query: String, entries: Vec<(String, u64)> },
+    MultiPopularity { query: String, entries: Vec<(String, popularity::CachedPopularityEntry)> },
     LyricsSearchDone { query: String, tracks: Vec<Track>, cache_updates: Vec<(String, String)> },
     FavToggled { trackhash: String, is_fav: bool },
     Cover { key: String, bytes: Vec<u8> },
@@ -175,6 +184,10 @@ struct App {
     last_nav_section: String,
     nav_history: Vec<String>,
     lyrics_cache: HashMap<String, String>,
+    yt_popularity: HashMap<String, u64>,
+    pop_cache: HashMap<String, popularity::CachedPopularityEntry>,
+    pop_basis: String,
+    pop_modal: Option<(String, String, Option<popularity::CachedPopularityEntry>)>,
     sort_modal: Option<usize>,
     playlist_modal: Option<(Track, usize, bool, String)>, // (track, selected_idx, creating_new, new_name)
     help_modal: bool,
@@ -189,13 +202,20 @@ struct App {
     artist_page: Option<ArtistPage>,
     artist_tab: usize, // 0=Songs, 1=Albums, 2=Singles & EPs
     clip_on: bool,
+    clip_fullscreen: bool,
     clip_entry: Option<clips::ClipEntry>,
     clip_stream_url: String,
     clip_trackhash: String,
     clip_streamer: Option<clips::InlineClip>,
     clip_frame: Option<StatefulProtocol>,
+    clip_dims: (u32, u32),
     clip_last_frame: Instant,
     clip_retries: u8,
+    sync_role: Option<sync::SyncRole>,
+    sync_last_broadcast: Instant,
+    sync_last_followers: usize,
+    sync_last_queue_sig: (usize, String, String),
+    synced_track: Option<Track>,
     vim_cmd: Option<String>,
     pending_g: Option<Instant>,
     scrobbled_key: String,
@@ -248,6 +268,8 @@ impl App {
 
         let theme = get_theme(&cfg.theme);
         let discord_client_id = cfg.discord_client_id.clone();
+        let init_pop_cfg = cfg.popularity.clone();
+        let init_sort_modes = cfg.sort_modes.clone();
         let app = Self {
             cfg,
             theme,
@@ -267,7 +289,7 @@ impl App {
             album_grid_scroll: 0,
             album_grid_cols: 3,
             saved_cursors: HashMap::new(),
-            sort_modes: HashMap::new(),
+            sort_modes: init_sort_modes,
             cached_albums: Vec::new(),
             album_dates: HashMap::new(),
             table_state,
@@ -287,6 +309,10 @@ impl App {
             last_nav_section: "favorites".to_string(),
             nav_history: Vec::new(),
             lyrics_cache: HashMap::new(),
+            yt_popularity: load_yt_popularity(),
+            pop_cache: popularity::load_cache(&init_pop_cfg),
+            pop_basis: "youtube".to_string(),
+            pop_modal: None,
             sort_modal: None,
             playlist_modal: None,
             help_modal: false,
@@ -301,13 +327,20 @@ impl App {
             artist_page: None,
             artist_tab: 0,
             clip_on: false,
+            clip_fullscreen: false,
             clip_entry: None,
             clip_stream_url: String::new(),
             clip_trackhash: String::new(),
             clip_streamer: None,
             clip_frame: None,
+            clip_dims: (16, 9),
             clip_last_frame: Instant::now(),
             clip_retries: 0,
+            sync_role: sync::connect_or_host(),
+            sync_last_broadcast: Instant::now(),
+            sync_last_followers: 0,
+            sync_last_queue_sig: (0, String::new(), String::new()),
+            synced_track: None,
             vim_cmd: None,
             pending_g: None,
             scrobbled_key: String::new(),
@@ -629,11 +662,44 @@ impl App {
             self.render_queue();
             return;
         }
+        if view == "popular" {
+            let mut all_tracks: Vec<Track> = Vec::new();
+            all_tracks.extend(self.cache.favorites.iter().cloned());
+            for pls in self.cache.playlist_tracks.values() {
+                all_tracks.extend(pls.iter().cloned());
+            }
+            let tracks = dedupe_tracks(all_tracks);
+            let mode = self.sort_mode_for("popular").to_string();
+            let asc = mode == "popularity_asc";
+            let scores: Vec<Option<f64>> = tracks
+                .iter()
+                .map(|t| self.pop_score_for(&t.artists, &t.title))
+                .collect();
+            let mut idxs: Vec<usize> = (0..tracks.len()).collect();
+            idxs.sort_by(|&i, &j| {
+                let cmp = match (scores[i], scores[j]) {
+                    (Some(x), Some(y)) => if asc { x.total_cmp(&y) } else { y.total_cmp(&x) },
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                };
+                cmp.then_with(|| tracks[i].title.to_lowercase().cmp(&tracks[j].title.to_lowercase()))
+            });
+            let tracks: Vec<Track> = idxs.into_iter().map(|i| tracks[i].clone()).collect();
+            self.set_tracks_rows(&format!("󰈸 Top Popular ({})", tracks.len()), tracks, false);
+            self.spawn_yt_popularity_sync();
+            return;
+        }
         if view == "favorites" {
             let mut favs = self.cache.favorites.clone();
             self.enrich_track_dates(&mut favs);
-            sort_tracks(&mut favs, &self.cfg.sort_mode);
+            let mode = self.sort_mode_for("favorites").to_string();
+            sort_tracks(&mut favs, &mode);
             self.set_tracks_rows(&format!("󰋑 Favorites ({})", favs.len()), favs, false);
+            if matches!(mode.as_str(), "popularity" | "popularity_asc") {
+                self.sort_current_by_yt_popularity();
+                self.spawn_yt_popularity_sync();
+            }
             if !self.online {
                 return;
             }
@@ -814,7 +880,11 @@ impl App {
                     self.enrich_track_dates(&mut tracks);
                     sort_tracks(&mut tracks, &self.cfg.sort_mode);
                     if self.view == "home" {
+                        let mode = self.sort_mode_for("home").to_string();
                         self.set_tracks_rows(&format!("󰋜 Recently Added ({})", tracks.len()), tracks, false);
+                        if matches!(mode.as_str(), "popularity" | "popularity_asc") {
+                            self.sort_current_by_yt_popularity();
+                        }
                     }
                 }
                 BgMsg::Albums(albums) => {
@@ -911,23 +981,88 @@ impl App {
                     self.status_msg = format!("Found {count} track(s) matching lyrics \"{query}\"");
                 }
                 BgMsg::SearchTop { query, res } => {
-                    if let Some(first_art) = res.artists.first() {
-                        self.ensure_artist_cover(&first_art.artisthash);
-                    } else if let Some(first_alb) = res.albums.first() {
-                        self.ensure_album_cover(first_alb);
-                    }
                     self.view = "search".to_string();
-                    let mut items = vec![RowItem::Back];
+                    let mut items = Vec::new();
                     items.extend(res.artists.into_iter().map(RowItem::Artist));
                     items.extend(res.albums.into_iter().map(RowItem::Album));
                     items.extend(res.tracks.into_iter().map(RowItem::Track));
-                    let count = items.len().saturating_sub(1);
+
+                    // Queue background YouTube view-count lookups for uncached top candidates
+                    let mut to_fetch: Vec<(String, String, String)> = Vec::new();
+                    for item in items.iter().take(12) {
+                        if to_fetch.len() >= 5 {
+                            break;
+                        }
+                        match item {
+                            RowItem::Track(t) => {
+                                let k = yt_cache_key(&t.artists, &t.title);
+                                if !self.yt_popularity.contains_key(&k) {
+                                    to_fetch.push((k, t.artists.clone(), t.title.clone()));
+                                }
+                            }
+                            RowItem::Album(a) => {
+                                let k = yt_cache_key(&a.artists, &a.title);
+                                if !self.yt_popularity.contains_key(&k) {
+                                    to_fetch.push((k, a.artists.clone(), a.title.clone()));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    let mut rows = vec![RowItem::Back];
+                    rows.extend(items);
+                    let count = rows.len().saturating_sub(1);
                     self.title = format!("Search \"{query}\" ({count})");
-                    self.rows = items;
-                    if self.rows.len() > 1 {
-                        self.table_state.select(Some(1));
-                    } else {
-                        self.reset_cursor();
+                    self.rows = rows;
+                    self.rerank_search_rows(&query);
+
+                    if !to_fetch.is_empty() {
+                        let tx = self.tx.clone();
+                        let q_bg = query.clone();
+                        std::thread::spawn(move || {
+                            let mut fetched = Vec::new();
+                            for (key, artist, title) in to_fetch {
+                                if let Some(views) = fetch_yt_views(&artist, &title) {
+                                    fetched.push((key, views));
+                                }
+                            }
+                            if !fetched.is_empty() {
+                                let _ = tx.send(BgMsg::YtPopularity {
+                                    query: q_bg,
+                                    entries: fetched,
+                                });
+                            }
+                        });
+                    }
+                }
+                BgMsg::MultiPopularity { query, entries } => {
+                    let count = entries.len();
+                    for (k, entry) in entries {
+                        if let Some(yt_v) = entry.youtube_views() {
+                            self.yt_popularity.insert(k.clone(), yt_v);
+                        }
+                        self.pop_cache.insert(k, entry);
+                    }
+                    popularity::save_cache(&self.pop_cache);
+                    if self.view == "search" && self.title.contains(&query) {
+                        self.rerank_search_rows(&query);
+                    } else if matches!(self.current_sort_mode(), "popularity" | "popularity_asc") {
+                        self.sort_current_by_yt_popularity();
+                        self.status_msg = format!("Synced multi-source popularity ({count} updated)");
+                    }
+                }
+                BgMsg::YtPopularity { query, entries } => {
+                    let count = entries.len();
+                    for (k, v) in entries {
+                        self.yt_popularity.insert(k, v);
+                    }
+                    save_yt_popularity(&self.yt_popularity);
+                    if self.view == "search" && self.title.contains(&query) {
+                        self.rerank_search_rows(&query);
+                    } else if matches!(self.current_sort_mode(), "popularity" | "popularity_asc") {
+                        self.sort_current_by_yt_popularity();
+                        self.status_msg = format!("Synced YouTube popularity ({count} updated)");
                     }
                 }
                 BgMsg::FavToggled { trackhash, is_fav } => {
@@ -1020,6 +1155,7 @@ impl App {
             self.clip_last_frame = Instant::now();
             self.clip_retries = 0;
             if let Ok(dyn_img) = image::load_from_memory(&bytes) {
+                self.clip_dims = (dyn_img.width().max(1), dyn_img.height().max(1));
                 self.clip_frame = Some(self.picker.new_resize_protocol(dyn_img));
             }
         }
@@ -1078,7 +1214,8 @@ impl App {
         let tx = self.tx.clone();
         let th = self.clip_trackhash.clone();
         self.clip_last_frame = Instant::now();
-        self.clip_streamer = Some(clips::InlineClip::spawn(url, start_sec, 420, 260, move |bytes| {
+        let (cw, ch) = if self.clip_fullscreen { (1280, 720) } else { (420, 260) };
+        self.clip_streamer = Some(clips::InlineClip::spawn(url, start_sec, cw, ch, move |bytes| {
             let _ = tx.send(BgMsg::ClipFrame { trackhash: th.clone(), bytes });
         }));
     }
@@ -1178,7 +1315,9 @@ impl App {
             .map(|s| s.as_str())
             .unwrap_or(match view {
                 "favorites" => self.cfg.sort_mode.as_str(),
+                "popular" => "popularity",
                 "albums" => "newest",
+                "search" => "relevance",
                 _ => "default",
             })
     }
@@ -1190,9 +1329,66 @@ impl App {
     fn apply_sort_mode(&mut self, mode: &str) {
         let view = self.view.clone();
         self.sort_modes.insert(view.clone(), mode.to_string());
+        self.cfg.sort_modes.insert(view.clone(), mode.to_string());
+        if view == "popular" {
+            let mut all_tracks: Vec<Track> = Vec::new();
+            all_tracks.extend(self.cache.favorites.iter().cloned());
+            for pls in self.cache.playlist_tracks.values() {
+                all_tracks.extend(pls.iter().cloned());
+            }
+            let tracks = dedupe_tracks(all_tracks);
+            let mode = self.sort_mode_for("popular").to_string();
+            let asc = mode == "popularity_asc";
+            let scores: Vec<Option<f64>> = tracks
+                .iter()
+                .map(|t| self.pop_score_for(&t.artists, &t.title))
+                .collect();
+            let mut idxs: Vec<usize> = (0..tracks.len()).collect();
+            idxs.sort_by(|&i, &j| {
+                let cmp = match (scores[i], scores[j]) {
+                    (Some(x), Some(y)) => if asc { x.total_cmp(&y) } else { y.total_cmp(&x) },
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                };
+                cmp.then_with(|| tracks[i].title.to_lowercase().cmp(&tracks[j].title.to_lowercase()))
+            });
+            let tracks: Vec<Track> = idxs.into_iter().map(|i| tracks[i].clone()).collect();
+            self.set_tracks_rows(&format!("󰈸 Top Popular ({})", tracks.len()), tracks, false);
+            self.spawn_yt_popularity_sync();
+            return;
+        }
         if view == "favorites" {
             self.cfg.sort_mode = mode.to_string();
-            self.cfg.save();
+        }
+        self.cfg.save();
+        if view == "popular" {
+            let mut all_tracks: Vec<Track> = Vec::new();
+            all_tracks.extend(self.cache.favorites.iter().cloned());
+            for pls in self.cache.playlist_tracks.values() {
+                all_tracks.extend(pls.iter().cloned());
+            }
+            let tracks = dedupe_tracks(all_tracks);
+            let mode = self.sort_mode_for("popular").to_string();
+            let asc = mode == "popularity_asc";
+            let scores: Vec<Option<f64>> = tracks
+                .iter()
+                .map(|t| self.pop_score_for(&t.artists, &t.title))
+                .collect();
+            let mut idxs: Vec<usize> = (0..tracks.len()).collect();
+            idxs.sort_by(|&i, &j| {
+                let cmp = match (scores[i], scores[j]) {
+                    (Some(x), Some(y)) => if asc { x.total_cmp(&y) } else { y.total_cmp(&x) },
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                };
+                cmp.then_with(|| tracks[i].title.to_lowercase().cmp(&tracks[j].title.to_lowercase()))
+            });
+            let tracks: Vec<Track> = idxs.into_iter().map(|i| tracks[i].clone()).collect();
+            self.set_tracks_rows(&format!("󰈸 Top Popular ({})", tracks.len()), tracks, false);
+            self.spawn_yt_popularity_sync();
+            return;
         }
         if view == "favorites" {
             let mut favs = self.cache.favorites.clone();
@@ -1227,11 +1423,32 @@ impl App {
                 }),
                 "duration_asc" => albs.sort_by(|a, b| a.duration.total_cmp(&b.duration)),
                 "duration_desc" => albs.sort_by(|a, b| b.duration.total_cmp(&a.duration)),
-                _ => {} // newest / default / popularity = server order (created_date desc)
+                "popularity" | "popularity_asc" => {
+                    let asc = mode == "popularity_asc";
+                    let scores: Vec<Option<f64>> = albs
+                        .iter()
+                        .map(|a| self.pop_score_for(&a.artists, &a.title))
+                        .collect();
+                    let mut idxs: Vec<usize> = (0..albs.len()).collect();
+                    idxs.sort_by(|&i, &j| {
+                        let cmp = match (scores[i], scores[j]) {
+                            (Some(x), Some(y)) => if asc { x.total_cmp(&y) } else { y.total_cmp(&x) },
+                            (Some(_), None) => std::cmp::Ordering::Less,
+                            (None, Some(_)) => std::cmp::Ordering::Greater,
+                            (None, None) => std::cmp::Ordering::Equal,
+                        };
+                        cmp.then_with(|| albs[i].title.to_lowercase().cmp(&albs[j].title.to_lowercase()))
+                    });
+                    albs = idxs.into_iter().map(|i| albs[i].clone()).collect();
+                }
+                _ => {} // newest / default = server order (created_date desc)
             }
             self.rows = albs.into_iter().map(RowItem::Album).collect();
             self.album_grid_idx = 0;
             self.reset_cursor();
+            if matches!(mode, "popularity" | "popularity_asc") {
+                self.spawn_yt_popularity_sync();
+            }
         } else {
             let mut tracks: Vec<Track> = self
                 .rows
@@ -1241,9 +1458,37 @@ impl App {
             if !tracks.is_empty() {
                 let has_back = matches!(self.rows.first(), Some(RowItem::Back));
                 self.enrich_track_dates(&mut tracks);
-                sort_tracks(&mut tracks, mode);
+                if view == "search" && mode == "relevance" {
+                    let q = self.title.split('"').nth(1).unwrap_or("").to_string();
+                    self.rerank_search_rows(&q);
+                } else if matches!(mode, "popularity" | "popularity_asc") {
+                    let asc = mode == "popularity_asc";
+                    let scores: Vec<Option<f64>> = tracks
+                        .iter()
+                        .map(|t| self.pop_score_for(&t.artists, &t.title))
+                        .collect();
+                    let mut idxs: Vec<usize> = (0..tracks.len()).collect();
+                    idxs.sort_by(|&i, &j| {
+                        let cmp = match (scores[i], scores[j]) {
+                            (Some(x), Some(y)) => if asc { x.total_cmp(&y) } else { y.total_cmp(&x) },
+                            (Some(_), None) => std::cmp::Ordering::Less,
+                            (None, Some(_)) => std::cmp::Ordering::Greater,
+                            (None, None) => std::cmp::Ordering::Equal,
+                        };
+                        cmp.then_with(|| tracks[i].title.to_lowercase().cmp(&tracks[j].title.to_lowercase()))
+                    });
+                    tracks = idxs.into_iter().map(|i| tracks[i].clone()).collect();
+                } else {
+                    sort_tracks(&mut tracks, mode);
+                }
                 let title = self.title.clone();
                 self.set_tracks_rows(&title, tracks, has_back);
+                if view == "search" && mode == "relevance" {
+                    let q = self.title.split('"').nth(1).unwrap_or("").to_string();
+                    self.rerank_search_rows(&q);
+                } else if matches!(mode, "popularity" | "popularity_asc") {
+                    self.spawn_yt_popularity_sync();
+                }
             }
         }
         self.status_msg = format!("Sort: {}", sort_label(mode));
@@ -1435,8 +1680,28 @@ Playback & Library
         let mut items = vec![RowItem::Back];
         match self.artist_tab % 3 {
             0 => {
-                let mut tracks = page.tracks.clone();
-                sort_tracks(&mut tracks, &self.cfg.sort_mode);
+                let mut tracks = dedupe_tracks(page.tracks.clone());
+                let mode = self.sort_mode_for("artist_detail").to_string();
+                if matches!(mode.as_str(), "popularity" | "popularity_asc") {
+                    let asc = mode == "popularity_asc";
+                    let scores: Vec<Option<f64>> = tracks
+                        .iter()
+                        .map(|t| self.pop_score_for(&t.artists, &t.title))
+                        .collect();
+                    let mut idxs: Vec<usize> = (0..tracks.len()).collect();
+                    idxs.sort_by(|&i, &j| {
+                        let cmp = match (scores[i], scores[j]) {
+                            (Some(x), Some(y)) => if asc { x.total_cmp(&y) } else { y.total_cmp(&x) },
+                            (Some(_), None) => std::cmp::Ordering::Less,
+                            (None, Some(_)) => std::cmp::Ordering::Greater,
+                            (None, None) => std::cmp::Ordering::Equal,
+                        };
+                        cmp.then_with(|| tracks[i].title.to_lowercase().cmp(&tracks[j].title.to_lowercase()))
+                    });
+                    tracks = idxs.into_iter().map(|i| tracks[i].clone()).collect();
+                } else {
+                    sort_tracks(&mut tracks, &mode);
+                }
                 self.title = format!("󰠃 {} · [{active}] ({} songs, v: tab)", page.artist.name, tracks.len());
                 items.extend(tracks.into_iter().map(RowItem::Track));
             }
@@ -1561,7 +1826,11 @@ Playback & Library
                         .iter()
                         .position(|x| x.trackhash == t.trackhash)
                         .unwrap_or(0);
-                    self.player.play_queue(tracks, start, &self.api);
+                    if self.is_follower() {
+                        self.sync_send(sync::SyncCmd::PlayQueue { tracks, start_idx: start });
+                    } else {
+                        self.player.play_queue(tracks, start, &self.api);
+                    }
                     self.ensure_cover(&t_clone);
                     self.status_msg = format!("Playing: {} — {}", t_clone.title, t_clone.artists);
                 }
@@ -1818,6 +2087,15 @@ Playback & Library
             }
             return;
         }
+        if self.pop_modal.is_some() {
+            match code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('i') | KeyCode::Enter => {
+                    self.pop_modal = None;
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.help_modal {
             match code {
                 KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') => self.help_modal = false,
@@ -2047,11 +2325,11 @@ Playback & Library
             match code {
                 KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('O') => {}
                 KeyCode::Char('j') | KeyCode::Down => {
-                    row = (row + 1) % 4;
+                    row = (row + 1) % 5;
                     self.settings_modal = Some((row, false, String::new()));
                 }
                 KeyCode::Char('k') | KeyCode::Up => {
-                    row = (row + 3) % 4;
+                    row = (row + 4) % 5;
                     self.settings_modal = Some((row, false, String::new()));
                 }
                 KeyCode::Enter | KeyCode::Char('l') => {
@@ -2069,12 +2347,22 @@ Playback & Library
                             self.cfg.save();
                             self.settings_modal = Some((2, false, String::new()));
                         }
-                        _ => {
+                        3 => {
                             let next = next_theme(self.theme.name);
                             self.theme = get_theme(next);
                             self.cfg.theme = next.to_string();
                             self.cfg.save();
                             self.settings_modal = Some((3, false, String::new()));
+                        }
+                        _ => {
+                            let next = match self.cfg.views_column.as_str() {
+                                "auto" => "always",
+                                "always" => "off",
+                                _ => "auto",
+                            };
+                            self.cfg.views_column = next.to_string();
+                            self.cfg.save();
+                            self.settings_modal = Some((4, false, String::new()));
                         }
                     }
                 }
@@ -2173,10 +2461,8 @@ Playback & Library
         if let Some(mut cmd) = self.vim_cmd.take() {
             match code {
                 KeyCode::Enter => {
-                    if matches!(cmd.as_str(), "q" | "q!" | "wq" | "wq!" | "x" | "quit" | "exit") {
-                        self.should_quit = true;
-                    }
                     self.status_msg.clear();
+                    self.exec_vim_cmd(&cmd);
                 }
                 KeyCode::Esc => self.status_msg.clear(),
                 KeyCode::Backspace => {
@@ -2309,6 +2595,10 @@ Playback & Library
                 self.status_msg = format!("Theme: {next}");
             }
             KeyCode::Char(' ') => {
+                if self.is_follower() {
+                    self.sync_send(sync::SyncCmd::TogglePause);
+                    return;
+                }
                 self.player.toggle_pause(&self.api);
                 if self.clip_on {
                     if self.player.paused {
@@ -2319,6 +2609,10 @@ Playback & Library
                 }
             }
             KeyCode::Char('n') => {
+                if self.is_follower() {
+                    self.sync_send(sync::SyncCmd::Next);
+                    return;
+                }
                 self.player.next_track(&self.api);
                 if let Some(cur) = self.player.current_track().cloned() {
                     self.ensure_cover(&cur);
@@ -2328,6 +2622,10 @@ Playback & Library
                 }
             }
             KeyCode::Char('p') if !mods.contains(KeyModifiers::CONTROL) => {
+                if self.is_follower() {
+                    self.sync_send(sync::SyncCmd::Prev);
+                    return;
+                }
                 self.player.prev_track(&self.api);
                 if let Some(cur) = self.player.current_track().cloned() {
                     self.ensure_cover(&cur);
@@ -2337,12 +2635,20 @@ Playback & Library
                 }
             }
             KeyCode::Char('[') => {
+                if self.is_follower() {
+                    self.sync_send(sync::SyncCmd::Seek(-10.0));
+                    return;
+                }
                 self.player.seek(-10.0);
                 if self.clip_on {
                     self.restart_clip_stream();
                 }
             }
             KeyCode::Char(']') => {
+                if self.is_follower() {
+                    self.sync_send(sync::SyncCmd::Seek(10.0));
+                    return;
+                }
                 self.player.seek(10.0);
                 if self.clip_on {
                     self.restart_clip_stream();
@@ -2353,16 +2659,28 @@ Playback & Library
             KeyCode::Char('{') => self.adjust_clip_offset(-10.0),
             KeyCode::Char('}') => self.adjust_clip_offset(10.0),
             KeyCode::Char('-') => {
+                if self.is_follower() {
+                    self.sync_send(sync::SyncCmd::VolumeDelta(-5));
+                    return;
+                }
                 self.player.set_volume(self.player.volume - 5);
                 self.cfg.volume = self.player.volume;
                 self.cfg.save();
             }
             KeyCode::Char('+') | KeyCode::Char('=') => {
+                if self.is_follower() {
+                    self.sync_send(sync::SyncCmd::VolumeDelta(5));
+                    return;
+                }
                 self.player.set_volume(self.player.volume + 5);
                 self.cfg.volume = self.player.volume;
                 self.cfg.save();
             }
             KeyCode::Char('z') => {
+                if self.is_follower() {
+                    self.sync_send(sync::SyncCmd::ToggleShuffle);
+                    return;
+                }
                 let on = self.player.toggle_shuffle();
                 self.cfg.shuffle = on;
                 self.cfg.save();
@@ -2376,10 +2694,31 @@ Playback & Library
                 };
             }
             KeyCode::Char('r') => {
+                if self.is_follower() {
+                    self.sync_send(sync::SyncCmd::CycleRepeat);
+                    return;
+                }
                 let mode = self.player.cycle_repeat();
                 self.cfg.repeat = mode.clone();
                 self.cfg.save();
                 self.status_msg = format!("Repeat: {}", mode.to_uppercase());
+            }
+            KeyCode::Char('F') => {
+                self.clip_fullscreen = !self.clip_fullscreen;
+                if self.clip_fullscreen {
+                    if !self.clip_on {
+                        self.clip_on = true;
+                        self.start_clip_for_current();
+                    } else {
+                        self.restart_clip_stream();
+                    }
+                    self.status_msg = "Fullscreen clip ON (F/Esc to exit)".to_string();
+                } else {
+                    if self.clip_on {
+                        self.restart_clip_stream();
+                    }
+                    self.status_msg = "Fullscreen clip OFF".to_string();
+                }
             }
             KeyCode::Char('s') => {
                 let cur_mode = self.current_sort_mode();
@@ -2406,6 +2745,39 @@ Playback & Library
             KeyCode::Char('?') => {
                 self.help_modal = true;
                 self.help_scroll = 0;
+            }
+            KeyCode::Char('i') => {
+                if let Some(idx) = self.table_state.selected() {
+                    match self.rows.get(idx) {
+                        Some(RowItem::Track(t)) => {
+                            let k = popularity::cache_key(&t.artists, &t.title);
+                            let entry = self.pop_cache.get(&k).cloned();
+                            self.pop_modal = Some((t.artists.clone(), t.title.clone(), entry));
+                        }
+                        Some(RowItem::Album(a)) => {
+                            let k = popularity::cache_key(&a.artists, &a.title);
+                            let entry = self.pop_cache.get(&k).cloned();
+                            self.pop_modal = Some((a.artists.clone(), a.title.clone(), entry));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            KeyCode::Char('B') => {
+                self.pop_basis = match self.pop_basis.as_str() {
+                    "composite" => "youtube".to_string(),
+                    "youtube" => "deezer".to_string(),
+                    _ => "composite".to_string(),
+                };
+                let label = match self.pop_basis.as_str() {
+                    "youtube" => "YT Views",
+                    "deezer" => "Deezer Rank",
+                    _ => "Composite Score",
+                };
+                self.status_msg = format!("Popularity basis: {label}");
+                if matches!(self.current_sort_mode(), "popularity" | "popularity_asc") {
+                    self.sort_current_by_yt_popularity();
+                }
             }
             KeyCode::Char('A') => {
                 if let Some(idx) = self.table_state.selected() {
@@ -2696,20 +3068,23 @@ Playback & Library
         let main_area = outer[0];
         let player_area = outer[1];
 
-        let show_sidebar = !tiny && area.width >= 40;
-        let content_area = if show_sidebar {
-            let side_w = if narrow { 15 } else { 19 };
-            let cols = Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([Constraint::Length(side_w), Constraint::Min(1)])
-                .split(main_area);
-            self.draw_sidebar(frame, cols[0]);
-            cols[1]
+        if self.clip_fullscreen {
+            self.draw_fullscreen_clip(frame, main_area);
         } else {
-            main_area
-        };
-
-        self.draw_main(frame, content_area, tiny, narrow);
+            let show_sidebar = !tiny && area.width >= 40;
+            let content_area = if show_sidebar {
+                let side_w = if narrow { 15 } else { 19 };
+                let cols = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Length(side_w), Constraint::Min(1)])
+                    .split(main_area);
+                self.draw_sidebar(frame, cols[0]);
+                cols[1]
+            } else {
+                main_area
+            };
+            self.draw_main(frame, content_area, tiny, narrow);
+        }
         if player_area.height > 0 {
             self.draw_player(frame, player_area, tiny, narrow);
         }
@@ -2737,6 +3112,9 @@ Playback & Library
         }
         if self.help_modal {
             self.draw_help_modal(frame, area);
+        }
+        if self.pop_modal.is_some() {
+            self.draw_pop_modal(frame, area);
         }
     }
 
@@ -3147,18 +3525,33 @@ Playback & Library
             .unwrap_or_default();
 
         let has_back_row = matches!(self.rows.first(), Some(RowItem::Back));
+        let show_views = !narrow
+            && match self.cfg.views_column.as_str() {
+                "off" => false,
+                "always" => true,
+                _ => {
+                    self.view == "popular"
+                        || matches!(self.current_sort_mode(), "popularity" | "popularity_asc")
+                }
+            };
         let table_rows: Vec<Row> = self
             .rows
             .iter()
             .enumerate()
             .map(|(i, item)| match item {
-                RowItem::Back => Row::new(vec![
-                    Cell::from(".."),
-                    Cell::from("↰ .. (Back)").style(Style::default().fg(self.theme.accent)),
-                    Cell::from(""),
-                    Cell::from(""),
-                    Cell::from(""),
-                ]),
+                RowItem::Back => {
+                    let mut cells = vec![
+                        Cell::from(".."),
+                        Cell::from("↰ .. (Back)").style(Style::default().fg(self.theme.accent)),
+                        Cell::from(""),
+                        Cell::from(""),
+                        Cell::from(""),
+                    ];
+                    if show_views {
+                        cells.push(Cell::from(""));
+                    }
+                    Row::new(cells)
+                }
                 RowItem::Track(t) => {
                     let is_now = !cur_hash.is_empty() && t.trackhash == cur_hash;
                     let display_idx = if has_back_row { i } else { i + 1 };
@@ -3183,6 +3576,16 @@ Playback & Library
                         Row::new(vec![
                             Cell::from(num).style(Style::default().fg(if is_now { self.theme.green } else { self.theme.dim })),
                             Cell::from(t.title.clone()).style(title_style),
+                        ])
+                    } else if show_views {
+                        let score_str = self.pop_cell_text(&t.artists, &t.title);
+                        Row::new(vec![
+                            Cell::from(num).style(Style::default().fg(if is_now { self.theme.green } else { self.theme.dim })),
+                            Cell::from(t.title.clone()).style(title_style),
+                            Cell::from(t.artists.clone()).style(Style::default().fg(self.theme.muted)),
+                            Cell::from(score_str).style(Style::default().fg(self.theme.accent)),
+                            Cell::from(fmt_time(t.duration)).style(Style::default().fg(self.theme.dim)),
+                            Cell::from(badges).style(Style::default().fg(if t.is_favorite { self.theme.pink } else { self.theme.dim })),
                         ])
                     } else {
                         Row::new(vec![
@@ -3221,6 +3624,15 @@ Playback & Library
 
         let widths = if narrow {
             vec![Constraint::Length(3), Constraint::Min(1)]
+        } else if show_views {
+            vec![
+                Constraint::Length(4),
+                Constraint::Percentage(43),
+                Constraint::Percentage(29),
+                Constraint::Length(10),
+                Constraint::Length(6),
+                Constraint::Length(3),
+            ]
         } else {
             vec![
                 Constraint::Length(4),
@@ -3233,6 +3645,13 @@ Playback & Library
 
         let header = if narrow {
             Row::new(vec!["#", "Title"])
+        } else if show_views {
+            let pop_hdr = match self.pop_basis.as_str() {
+                "youtube" => "Views",
+                "deezer" => "Deezer",
+                _ => "Score",
+            };
+            Row::new(vec!["#", "Title", "Artist", pop_hdr, "Time", "♥"])
         } else {
             Row::new(vec!["#", "Title", "Artist", "Time", "♥"])
         }
@@ -3261,6 +3680,8 @@ Playback & Library
                 let scope = if self.search_scope_local { "This list" } else { "Everywhere" };
                 let lyr = if self.search_lyrics { "ON" } else { "off" };
                 format!(" /{}   [Tab] {scope}   [^l] Lyrics: {lyr}", self.search_input)
+            } else if self.status_msg.starts_with("Sort: ") {
+                format!("  {}", self.sort_status_text())
             } else {
                 format!("  {}", self.status_msg)
             };
@@ -3586,6 +4007,17 @@ Playback & Library
             "one" => ("󰑘", self.theme.accent),
             _ => ("󰑖", self.theme.dim),
         };
+        let sync_badge = match &self.sync_role {
+            Some(sync::SyncRole::Follower(c))
+                if c.connected.load(std::sync::atomic::Ordering::Relaxed) =>
+            {
+                "SYNC · ".to_string()
+            }
+            Some(sync::SyncRole::Host(h)) if h.follower_count() > 0 => {
+                format!("HOST({}) · ", h.follower_count())
+            }
+            _ => String::new(),
+        };
         let right = Paragraph::new(vec![
             Line::from(vec![
                 Span::styled("󰒟 ", Style::default().fg(shf_color)),
@@ -3593,8 +4025,8 @@ Playback & Library
                 Span::styled(format!("{}%  ", self.player.volume), Style::default().fg(self.theme.fg)),
             ]),
             Line::from(Span::styled(
-                format!("mpv · Q:{}  ", self.player.queue.len()),
-                Style::default().fg(self.theme.dim),
+                format!("{sync_badge}mpv · Q:{}  ", self.player.queue.len()),
+                Style::default().fg(if sync_badge.is_empty() { self.theme.dim } else { self.theme.accent }),
             )),
         ])
         .alignment(Alignment::Right);
@@ -3812,7 +4244,7 @@ Playback & Library
         field: usize,
     ) {
         let w = 50u16.min(area.width.saturating_sub(2));
-        let h = 10u16.min(area.height.saturating_sub(2));
+        let h = 11u16.min(area.height.saturating_sub(2));
         let popup = Rect::new(
             area.x + (area.width.saturating_sub(w)) / 2,
             area.y + (area.height.saturating_sub(h)) / 2,
@@ -3842,7 +4274,7 @@ Playback & Library
 
     fn draw_settings_modal(&self, frame: &mut Frame, area: Rect, row: usize, editing: bool, buf: &str) {
         let w = 58u16.min(area.width.saturating_sub(2));
-        let h = 10u16.min(area.height.saturating_sub(2));
+        let h = 11u16.min(area.height.saturating_sub(2));
         let popup = Rect::new(
             area.x + (area.width.saturating_sub(w)) / 2,
             area.y + (area.height.saturating_sub(h)) / 2,
@@ -3850,11 +4282,17 @@ Playback & Library
             h,
         );
         frame.render_widget(Clear, popup);
+        let views_label = match self.cfg.views_column.as_str() {
+            "off" => "Off",
+            "always" => "Always on",
+            _ => "Popularity sort only",
+        };
         let rows_data = [
             ("Server URL", if editing && row == 0 { format!("{buf}▌") } else { self.cfg.server_url.clone() }),
             ("Local Music", if editing && row == 1 { format!("{buf}▌") } else { self.cfg.local_music_dir.clone() }),
             ("Quality", self.cfg.quality.clone()),
             ("Theme", self.theme.name.to_string()),
+            ("Views col", views_label.to_string()),
         ];
         let items: Vec<ListItem> = rows_data
             .iter()
@@ -4013,6 +4451,8 @@ fn sort_tracks(tracks: &mut [Track], mode: &str) {
 }
 
 fn main() -> io::Result<()> {
+    let start_clip_fs = std::env::args().any(|a| a == "--clip" || a == "--fullscreen-clip");
+
     // Query terminal graphics protocol BEFORE entering alternate screen (Kitty/Sixel/Halfblocks)
     let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::from_fontsize((8, 16)));
 
@@ -4023,11 +4463,20 @@ fn main() -> io::Result<()> {
     let mut terminal = Terminal::new(backend)?;
 
     let mut app = App::new(picker);
+    if start_clip_fs {
+        app.clip_on = true;
+        app.clip_fullscreen = true;
+        app.status_msg = "Synced fullscreen clip mode (F to toggle)".to_string();
+    }
 
     while !app.should_quit {
         app.handle_bg();
-        app.poll_mpris();
-        app.player.poll(&app.api);
+        app.poll_sync();
+        if !app.is_follower() {
+            app.poll_mpris();
+            app.player.poll(&app.api);
+            app.broadcast_sync();
+        }
         if app.clip_on {
             let cur_hash = app
                 .player
@@ -4087,4 +4536,978 @@ fn main() -> io::Result<()> {
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
     Ok(())
+}
+
+impl App {
+    fn rerank_search_rows(&mut self, query: &str) {
+        if self.rows.len() <= 1 {
+            self.reset_cursor();
+            return;
+        }
+        let q = query.trim().to_lowercase();
+        let pop = &self.pop_cache;
+        let yt = &self.yt_popularity;
+        let score_of = |artist: &str, title: &str| -> Option<f64> {
+            let k = yt_cache_key(artist, title);
+            if let Some(c) = pop.get(&k).and_then(|e| e.composite) {
+                return Some(c);
+            }
+            yt.get(&k).map(|&v| popularity::normalize_youtube_views(v))
+        };
+        let mut items: Vec<RowItem> = self.rows.drain(1..).collect();
+
+        let score_item = |r: &RowItem| -> i32 {
+            let (name, type_bonus, yt_key, fav_bonus) = match r {
+                RowItem::Artist(a) => (a.name.to_lowercase(), 30, String::new(), 0),
+                RowItem::Album(a) => (
+                    a.title.to_lowercase(),
+                    20,
+                    yt_cache_key(&a.artists, &a.title),
+                    0,
+                ),
+                RowItem::Track(t) => (
+                    t.title.to_lowercase(),
+                    15,
+                    yt_cache_key(&t.artists, &t.title),
+                    if t.is_favorite { 15 } else { 0 },
+                ),
+                RowItem::Playlist(p) => (p.name.to_lowercase(), 0, String::new(), 0),
+                RowItem::Back => return i32::MIN,
+            };
+            let match_score = if name == q {
+                1000
+            } else if name.starts_with(&q) {
+                500
+            } else if name.contains(&format!(" {q}")) {
+                300
+            } else if name.contains(&q) {
+                150
+            } else {
+                0
+            };
+            let yt_bonus = if !yt_key.is_empty() {
+                if let Some((art, tit)) = yt_key.split_once(" — ") {
+                    score_of(art, tit).map(|s| (s * 120.0) as i32).unwrap_or(0)
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            match_score + type_bonus + fav_bonus + yt_bonus - (name.len().min(60) as i32)
+        };
+
+        items.sort_by_key(|r| -score_item(r));
+
+        if let Some(best) = items.first() {
+            match best {
+                RowItem::Artist(a) => self.ensure_artist_cover(&a.artisthash),
+                RowItem::Album(a) => self.ensure_album_cover(a),
+                RowItem::Track(t) => self.ensure_cover(t),
+                _ => {}
+            }
+        }
+
+        let mut rows = vec![RowItem::Back];
+        rows.extend(items);
+        self.rows = rows;
+        self.table_state.select(Some(1));
+    }
+
+    fn sort_status_text(&self) -> String {
+        format_sort_status(self.current_sort_mode())
+    }
+
+    fn pop_score_for(&self, artist: &str, title: &str) -> Option<f64> {
+        let k = popularity::cache_key(artist, title);
+        match self.pop_basis.as_str() {
+            "youtube" => {
+                if let Some(v) = self.pop_cache.get(&k).and_then(|e| e.youtube_views()) {
+                    return Some(popularity::normalize_youtube_views(v));
+                }
+                self.yt_popularity
+                    .get(&k)
+                    .map(|&v| popularity::normalize_youtube_views(v))
+            }
+            "deezer" => self
+                .pop_cache
+                .get(&k)
+                .and_then(|e| e.deezer_rank())
+                .map(popularity::normalize_deezer_rank),
+            _ => {
+                if let Some(c) = self.pop_cache.get(&k).and_then(|e| e.composite) {
+                    return Some(c);
+                }
+                self.yt_popularity
+                    .get(&k)
+                    .map(|&v| popularity::normalize_youtube_views(v))
+            }
+        }
+    }
+
+    fn pop_cell_text(&self, artist: &str, title: &str) -> String {
+        let k = popularity::cache_key(artist, title);
+        let entry = self.pop_cache.get(&k);
+        match self.pop_basis.as_str() {
+            "youtube" => {
+                if let Some(v) = entry.and_then(|e| e.youtube_views()) {
+                    fmt_views(v)
+                } else if let Some(&v) = self.yt_popularity.get(&k) {
+                    fmt_views(v)
+                } else if entry.map(|e| e.negative).unwrap_or(false) {
+                    "—".to_string()
+                } else {
+                    "…".to_string()
+                }
+            }
+            "deezer" => {
+                if let Some(r) = entry.and_then(|e| e.deezer_rank()) {
+                    fmt_views(r)
+                } else if entry.is_some() {
+                    "—".to_string()
+                } else {
+                    "…".to_string()
+                }
+            }
+            _ => {
+                if let Some(e) = entry {
+                    if let Some(score) = e.display_score() {
+                        format!("{score}·{}/{}", e.coverage_have, e.coverage_total)
+                    } else if e.negative {
+                        "—".to_string()
+                    } else {
+                        "…".to_string()
+                    }
+                } else if let Some(&v) = self.yt_popularity.get(&k) {
+                    let s = (popularity::normalize_youtube_views(v) * 100.0).round() as u8;
+                    format!("{s}·1/1")
+                } else {
+                    "…".to_string()
+                }
+            }
+        }
+    }
+
+    fn exec_vim_cmd(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        // Vim-style :<line> jump to row number
+        if let Ok(num) = trimmed.parse::<usize>() {
+            if !self.rows.is_empty() {
+                let has_back = matches!(self.rows.first(), Some(RowItem::Back));
+                let target = if has_back {
+                    num.min(self.rows.len().saturating_sub(1))
+                } else {
+                    num.saturating_sub(1).min(self.rows.len().saturating_sub(1))
+                };
+                self.table_state.select(Some(target));
+                self.status_msg = format!("Row {num}");
+            }
+            return;
+        }
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let cmd = parts.next().unwrap_or("").to_lowercase();
+        let arg = parts.next().unwrap_or("").trim();
+
+        match cmd.as_str() {
+            "q" | "q!" | "wq" | "wq!" | "x" | "quit" | "exit" => {
+                self.should_quit = true;
+            }
+            // Navigation
+            "home" => self.spawn_load_view("home"),
+            "pop" | "popular" | "top" => self.spawn_load_view("popular"),
+            "fav" | "favs" | "favorites" => self.spawn_load_view("favorites"),
+            "alb" | "albums" => self.spawn_load_view("albums"),
+            "art" | "artists" => self.spawn_load_view("artists"),
+            "pl" | "playlists" => self.spawn_load_view("playlists"),
+            "queue" | "qu" => self.spawn_load_view("queue"),
+            // Playback (sync-aware)
+            "play" | "pause" | "pp" | "toggle" => {
+                if self.is_follower() {
+                    self.sync_send(sync::SyncCmd::TogglePause);
+                } else {
+                    self.player.toggle_pause(&self.api);
+                    if self.clip_on {
+                        if self.player.paused {
+                            self.stop_clip_stream();
+                        } else {
+                            self.restart_clip_stream();
+                        }
+                    }
+                }
+            }
+            "next" | "n" => {
+                if self.is_follower() {
+                    self.sync_send(sync::SyncCmd::Next);
+                } else {
+                    self.player.next_track(&self.api);
+                    if let Some(cur) = self.player.current_track().cloned() {
+                        self.ensure_cover(&cur);
+                    }
+                    if self.clip_on {
+                        self.start_clip_for_current();
+                    }
+                }
+            }
+            "prev" | "p" => {
+                if self.is_follower() {
+                    self.sync_send(sync::SyncCmd::Prev);
+                } else {
+                    self.player.prev_track(&self.api);
+                    if let Some(cur) = self.player.current_track().cloned() {
+                        self.ensure_cover(&cur);
+                    }
+                    if self.clip_on {
+                        self.start_clip_for_current();
+                    }
+                }
+            }
+            "vol" | "volume" => {
+                if arg.is_empty() {
+                    self.status_msg = format!("Volume: {}%", self.player.volume);
+                } else if arg.starts_with('+') || arg.starts_with('-') {
+                    if let Ok(d) = arg.parse::<i64>() {
+                        if self.is_follower() {
+                            self.sync_send(sync::SyncCmd::VolumeDelta(d));
+                        } else {
+                            self.player.set_volume(self.player.volume + d);
+                            self.cfg.volume = self.player.volume;
+                            self.cfg.save();
+                        }
+                        self.status_msg = format!("Volume: {}%", self.player.volume);
+                    } else {
+                        self.status_msg = format!("Invalid volume delta: {arg}");
+                    }
+                } else if let Ok(v) = arg.parse::<i64>() {
+                    if self.is_follower() {
+                        self.sync_send(sync::SyncCmd::VolumeDelta(v - self.player.volume));
+                    } else {
+                        self.player.set_volume(v);
+                        self.cfg.volume = self.player.volume;
+                        self.cfg.save();
+                    }
+                    self.status_msg = format!("Volume: {}%", v.clamp(0, 130));
+                } else {
+                    self.status_msg = "Usage: :vol <0-130|+5|-5>".to_string();
+                }
+            }
+            "seek" => {
+                if let Ok(d) = arg.parse::<f64>() {
+                    let delta = if arg.starts_with('+') || arg.starts_with('-') {
+                        d
+                    } else {
+                        d - self.player.position
+                    };
+                    if self.is_follower() {
+                        self.sync_send(sync::SyncCmd::Seek(delta));
+                    } else {
+                        self.player.seek(delta);
+                        if self.clip_on {
+                            self.restart_clip_stream();
+                        }
+                    }
+                    self.status_msg = format!("Seek: {:+.0}s", delta);
+                } else {
+                    self.status_msg = "Usage: :seek <+10|-10|seconds>".to_string();
+                }
+            }
+            "shuffle" | "shuf" => {
+                if self.is_follower() {
+                    self.sync_send(sync::SyncCmd::ToggleShuffle);
+                } else {
+                    let on = self.player.toggle_shuffle();
+                    self.cfg.shuffle = on;
+                    self.cfg.save();
+                    self.status_msg = format!("Shuffle: {}", if on { "ON" } else { "OFF" });
+                }
+            }
+            "repeat" => {
+                if self.is_follower() {
+                    self.sync_send(sync::SyncCmd::CycleRepeat);
+                } else {
+                    let mode = self.player.cycle_repeat();
+                    self.cfg.repeat = mode.clone();
+                    self.cfg.save();
+                    self.status_msg = format!("Repeat: {}", mode.to_uppercase());
+                }
+            }
+            // Clip & Modals
+            "clip" => {
+                if self.clip_on {
+                    self.clip_on = false;
+                    self.clip_fullscreen = false;
+                    self.stop_clip_stream();
+                    self.clip_frame = None;
+                    self.status_msg = "Clip off".to_string();
+                } else {
+                    self.clip_on = true;
+                    self.start_clip_for_current();
+                }
+            }
+            "fs" | "fullscreen" | "clipfs" => {
+                self.clip_fullscreen = !self.clip_fullscreen;
+                if self.clip_fullscreen {
+                    if !self.clip_on {
+                        self.clip_on = true;
+                        self.start_clip_for_current();
+                    } else {
+                        self.restart_clip_stream();
+                    }
+                    self.status_msg = "Fullscreen clip ON (F/:fs to exit)".to_string();
+                } else {
+                    if self.clip_on {
+                        self.restart_clip_stream();
+                    }
+                    self.status_msg = "Fullscreen clip OFF".to_string();
+                }
+            }
+            "lyrics" | "lyr" => self.spawn_lyrics_fetch(),
+            "settings" | "set" | "cfg" => {
+                self.settings_modal = Some((0, false, String::new()));
+            }
+            "login" => {
+                self.login_modal = Some((
+                    self.cfg.server_url.clone(),
+                    self.cfg.username.clone(),
+                    String::new(),
+                    0,
+                ));
+            }
+            "help" | "h" => {
+                self.help_modal = true;
+                self.help_scroll = 0;
+            }
+            "info" | "popinfo" => {
+                if let Some(idx) = self.table_state.selected() {
+                    match self.rows.get(idx) {
+                        Some(RowItem::Track(t)) => {
+                            let k = popularity::cache_key(&t.artists, &t.title);
+                            let entry = self.pop_cache.get(&k).cloned();
+                            self.pop_modal = Some((t.artists.clone(), t.title.clone(), entry));
+                        }
+                        Some(RowItem::Album(a)) => {
+                            let k = popularity::cache_key(&a.artists, &a.title);
+                            let entry = self.pop_cache.get(&k).cloned();
+                            self.pop_modal = Some((a.artists.clone(), a.title.clone(), entry));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            // Sort & Popularity
+            "sort" => {
+                if arg.is_empty() {
+                    let cur_mode = self.current_sort_mode();
+                    let cur = SORT_MODES.iter().position(|&m| m == cur_mode).unwrap_or(0);
+                    self.sort_modal = Some(cur);
+                } else {
+                    let mode = match arg.to_lowercase().as_str() {
+                        "new" | "newest" => "newest",
+                        "old" | "oldest" => "oldest",
+                        "pop" | "popularity" | "views" | "most" => "popularity",
+                        "popasc" | "least" => "popularity_asc",
+                        "title" => "title_asc",
+                        "artist" => "artist_asc",
+                        "album" => "album_asc",
+                        "dur" | "duration" => "duration_desc",
+                        "rand" | "random" => "random",
+                        "rel" | "relevance" => "relevance",
+                        _ => {
+                            self.status_msg = format!("Unknown sort: {arg}");
+                            return;
+                        }
+                    };
+                    self.apply_sort_mode(mode);
+                }
+            }
+            "basis" | "views" => {
+                let next = match arg.to_lowercase().as_str() {
+                    "views" | "yt" | "youtube" => "youtube",
+                    "deezer" | "dz" => "deezer",
+                    "score" | "composite" => "composite",
+                    "" => match self.pop_basis.as_str() {
+                        "youtube" => "deezer",
+                        "deezer" => "composite",
+                        _ => "youtube",
+                    },
+                    _ => {
+                        self.status_msg = "Usage: :basis <views|deezer|score>".to_string();
+                        return;
+                    }
+                };
+                self.pop_basis = next.to_string();
+                self.status_msg = format!("Popularity basis: {next}");
+                if matches!(self.current_sort_mode(), "popularity" | "popularity_asc") {
+                    self.sort_current_by_yt_popularity();
+                }
+            }
+            "syncpop" => {
+                self.spawn_yt_popularity_sync();
+            }
+            // Theme
+            "theme" => {
+                let next = if arg.is_empty() {
+                    next_theme(self.theme.name).to_string()
+                } else {
+                    arg.to_lowercase()
+                };
+                if theme::THEME_NAMES.contains(&next.as_str()) {
+                    self.theme = get_theme(&next);
+                    self.cfg.theme = next.clone();
+                    self.cfg.save();
+                    self.status_msg = format!("Theme: {next}");
+                } else {
+                    self.status_msg = format!("Themes: {}", theme::THEME_NAMES.join(", "));
+                }
+            }
+            // Search
+            "search" | "s" => {
+                if arg.is_empty() {
+                    self.search_active = true;
+                    self.search_input.clear();
+                } else {
+                    self.search_input = arg.to_string();
+                    self.search_active = false;
+                    self.run_search(arg);
+                }
+            }
+            _ => {
+                self.status_msg = format!(
+                    "Unknown :{cmd} — try :q :pop :fav :alb :art :pl :queue :clip :fs :sort :vol :seek :theme :set"
+                );
+            }
+        }
+    }
+
+    fn is_follower(&self) -> bool {
+        matches!(&self.sync_role, Some(sync::SyncRole::Follower(c)) if c.connected.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    fn sync_send(&self, cmd: sync::SyncCmd) {
+        if let Some(sync::SyncRole::Follower(c)) = &self.sync_role {
+            c.send(cmd);
+        }
+    }
+
+    fn poll_sync(&mut self) {
+        let mut cmds = Vec::new();
+        let mut follower_state = None;
+        match &self.sync_role {
+            Some(sync::SyncRole::Host(h)) => {
+                cmds = h.poll_cmds();
+            }
+            Some(sync::SyncRole::Follower(c)) => {
+                follower_state = c.latest_state();
+            }
+            None => {}
+        }
+        for cmd in cmds {
+            match cmd {
+                sync::SyncCmd::TogglePause => {
+                    self.player.toggle_pause(&self.api);
+                    if self.clip_on {
+                        if self.player.paused {
+                            self.stop_clip_stream();
+                        } else {
+                            self.restart_clip_stream();
+                        }
+                    }
+                }
+                sync::SyncCmd::Next => {
+                    self.player.next_track(&self.api);
+                    if let Some(cur) = self.player.current_track().cloned() {
+                        self.ensure_cover(&cur);
+                    }
+                    if self.clip_on {
+                        self.start_clip_for_current();
+                    }
+                }
+                sync::SyncCmd::Prev => {
+                    self.player.prev_track(&self.api);
+                    if let Some(cur) = self.player.current_track().cloned() {
+                        self.ensure_cover(&cur);
+                    }
+                    if self.clip_on {
+                        self.start_clip_for_current();
+                    }
+                }
+                sync::SyncCmd::Seek(d) => {
+                    self.player.seek(d);
+                    if self.clip_on {
+                        self.restart_clip_stream();
+                    }
+                }
+                sync::SyncCmd::VolumeDelta(dv) => {
+                    self.player.set_volume(self.player.volume + dv);
+                    self.cfg.volume = self.player.volume;
+                    self.cfg.save();
+                }
+                sync::SyncCmd::ToggleShuffle => {
+                    self.player.toggle_shuffle();
+                    if self.view == "queue" {
+                        self.render_queue();
+                    }
+                }
+                sync::SyncCmd::CycleRepeat => {
+                    self.player.cycle_repeat();
+                }
+                sync::SyncCmd::PlayQueue { tracks, start_idx } => {
+                    self.player.play_queue(tracks, start_idx, &self.api);
+                    if let Some(cur) = self.player.current_track().cloned() {
+                        self.ensure_cover(&cur);
+                    }
+                    if self.clip_on {
+                        self.start_clip_for_current();
+                    }
+                }
+            }
+        }
+        if let Some(st) = follower_state {
+            let prev_hash = self
+                .synced_track
+                .as_ref()
+                .map(|t| t.trackhash.clone())
+                .unwrap_or_default();
+            let new_hash = st
+                .track
+                .as_ref()
+                .map(|t| t.trackhash.clone())
+                .unwrap_or_default();
+            let was_paused = self.player.paused;
+            let prev_pos = self.player.position;
+
+            self.player.position = st.position;
+            self.player.duration = st.duration;
+            self.player.playing = st.playing;
+            self.player.paused = st.paused;
+            self.player.volume = st.volume;
+            self.player.shuffle = st.shuffle;
+            self.player.repeat = st.repeat;
+            self.player.index = st.queue_idx;
+            self.synced_track = st.track.clone();
+            if let Some(real_q) = st.queue {
+                self.player.queue = real_q;
+                self.player.index = st.queue_idx.min(self.player.queue.len().saturating_sub(1));
+                if self.view == "queue" {
+                    self.render_queue();
+                }
+            } else if let Some(ref tr) = st.track {
+                if self.player.queue.is_empty() {
+                    self.player.queue = vec![tr.clone()];
+                    self.player.index = 0;
+                } else {
+                    self.player.index = st.queue_idx.min(self.player.queue.len().saturating_sub(1));
+                }
+            }
+            if let Some(ref tr) = st.track {
+                if new_hash != prev_hash {
+                    self.ensure_cover(tr);
+                }
+            }
+            if self.clip_on {
+                if new_hash != prev_hash && !new_hash.is_empty() {
+                    self.clip_trackhash = new_hash;
+                    if !st.clip_stream_url.is_empty() {
+                        self.clip_entry = st.clip_entry;
+                        self.clip_stream_url = st.clip_stream_url;
+                        self.restart_clip_stream();
+                    } else {
+                        self.start_clip_for_current();
+                    }
+                } else if was_paused != self.player.paused {
+                    if self.player.paused {
+                        self.stop_clip_stream();
+                    } else {
+                        self.restart_clip_stream();
+                    }
+                } else if (self.player.position - prev_pos).abs() > 3.0 {
+                    self.restart_clip_stream();
+                }
+            }
+        }
+    }
+
+    fn broadcast_sync(&mut self) {
+        if self.sync_last_broadcast.elapsed() < Duration::from_millis(150) {
+            return;
+        }
+        self.sync_last_broadcast = Instant::now();
+        let Some(sync::SyncRole::Host(ref h)) = self.sync_role else {
+            return;
+        };
+        let fc = h.follower_count();
+        if fc == 0 {
+            self.sync_last_followers = 0;
+            return;
+        }
+        let new_follower = fc > self.sync_last_followers;
+        self.sync_last_followers = fc;
+        let q_sig = (
+            self.player.queue.len(),
+            self.player.queue.first().map(|t| t.trackhash.clone()).unwrap_or_default(),
+            self.player.queue.last().map(|t| t.trackhash.clone()).unwrap_or_default(),
+        );
+        let send_queue = new_follower || q_sig != self.sync_last_queue_sig;
+        if send_queue {
+            self.sync_last_queue_sig = q_sig;
+        }
+        let st = sync::SyncState {
+            track: self.player.current_track().cloned(),
+            position: self.player.position,
+            duration: self.player.duration,
+            playing: self.player.playing,
+            paused: self.player.paused,
+            volume: self.player.volume,
+            shuffle: self.player.shuffle,
+            repeat: self.player.repeat.clone(),
+            queue_len: self.player.queue.len(),
+            queue_idx: self.player.index,
+            queue: if send_queue { Some(self.player.queue.clone()) } else { None },
+            clip_entry: self.clip_entry.clone(),
+            clip_stream_url: self.clip_stream_url.clone(),
+        };
+        h.broadcast(&st);
+    }
+
+    fn draw_fullscreen_clip(&mut self, frame: &mut Frame, area: Rect) {
+        if let Some(proto) = self.clip_frame.as_mut() {
+            let (fw, fh) = self.picker.font_size();
+            let fw = fw.max(1) as f32;
+            let fh = fh.max(1) as f32;
+            let area_px_w = area.width as f32 * fw;
+            let area_px_h = area.height as f32 * fh;
+            let aspect = (self.clip_dims.0 as f32) / (self.clip_dims.1.max(1) as f32);
+            let (fit_px_w, fit_px_h) = if area_px_w / area_px_h.max(1.0) > aspect {
+                (area_px_h * aspect, area_px_h)
+            } else {
+                (area_px_w, area_px_w / aspect)
+            };
+            let w = ((fit_px_w / fw).round() as u16).clamp(1, area.width);
+            let h = ((fit_px_h / fh).round() as u16).clamp(1, area.height);
+            let x = area.x + (area.width.saturating_sub(w)) / 2;
+            let y = area.y + (area.height.saturating_sub(h)) / 2;
+            let target = Rect::new(x, y, w, h);
+            let img = ratatui_image::StatefulImage::default()
+                .resize(ratatui_image::Resize::Fit(None));
+            frame.render_stateful_widget(img, target, proto);
+        } else {
+            let msg = if let Some(tr) = self.player.current_track() {
+                if self.player.paused {
+                    format!("Paused — {} (F: exit fullscreen)", tr.title)
+                } else {
+                    format!("Loading clip for {}… (C: pick · F: exit)", tr.title)
+                }
+            } else {
+                "Nothing playing yet — start playback in your main sw-tui window (F: exit)".to_string()
+            };
+            let p = Paragraph::new(vec![
+                Line::from(""),
+                Line::from(Span::styled(msg, Style::default().fg(self.theme.accent))),
+            ])
+            .alignment(Alignment::Center);
+            frame.render_widget(p, area);
+        }
+    }
+
+    fn draw_pop_modal(&self, frame: &mut Frame, area: Rect) {
+        let Some((ref artist, ref title, ref entry_opt)) = self.pop_modal else {
+            return;
+        };
+        let w = area.width.min(64).max(38);
+        let h = 15u16.min(area.height.saturating_sub(2));
+        let x = area.x + (area.width.saturating_sub(w)) / 2;
+        let y = area.y + (area.height.saturating_sub(h)) / 2;
+        let rect = Rect::new(x, y, w, h);
+        frame.render_widget(Clear, rect);
+        let block = Block::default()
+            .title(" Popularity Breakdown (i/Esc to close) ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(self.theme.accent));
+        let inner = block.inner(rect);
+        frame.render_widget(block, rect);
+
+        let mut lines = vec![
+            Line::from(vec![
+                Span::styled("Track: ", Style::default().fg(self.theme.dim)),
+                Span::styled(format!("{title} — {artist}"), Style::default().fg(self.theme.fg_bright).add_modifier(Modifier::BOLD)),
+            ]),
+            Line::from(""),
+        ];
+        if let Some(entry) = entry_opt {
+            let score_txt = entry
+                .display_score()
+                .map(|s| format!("{s}/100 ({}/{} sources)", entry.coverage_have, entry.coverage_total))
+                .unwrap_or_else(|| if entry.negative { "Not found (negative-cached)".to_string() } else { "Pending".to_string() });
+            lines.push(Line::from(vec![
+                Span::styled("Composite: ", Style::default().fg(self.theme.dim)),
+                Span::styled(score_txt, Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)),
+            ]));
+            lines.push(Line::from(""));
+            if entry.sources.is_empty() {
+                lines.push(Line::from(Span::styled("  No matched sources yet.", Style::default().fg(self.theme.muted))));
+            } else {
+                for (name, m) in &entry.sources {
+                    let norm_pct = (m.normalized * 100.0).round() as u8;
+                    let conf_pct = (m.confidence * 100.0).round() as u8;
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("  {name:<12} "), Style::default().fg(self.theme.fg_bright)),
+                        Span::styled(format!("raw {:<7} ", m.raw_label), Style::default().fg(self.theme.accent)),
+                        Span::styled(format!("norm {norm_pct:>3}/100 "), Style::default().fg(self.theme.green)),
+                        Span::styled(format!("conf {conf_pct:>3}%"), Style::default().fg(self.theme.dim)),
+                    ]));
+                }
+            }
+        } else {
+            lines.push(Line::from(Span::styled("  Pending fetch (not yet cached).", Style::default().fg(self.theme.muted))));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled("  B: cycle table basis (Score / YT Views / Deezer)", Style::default().fg(self.theme.dim))));
+        frame.render_widget(Paragraph::new(lines), inner);
+    }
+
+    fn sort_current_by_yt_popularity(&mut self) {
+        let asc = self.current_sort_mode() == "popularity_asc";
+        if self.view == "albums" {
+            let albs: Vec<Album> = self
+                .rows
+                .iter()
+                .filter_map(|r| if let RowItem::Album(a) = r { Some(a.clone()) } else { None })
+                .collect();
+            let scores: Vec<Option<f64>> = albs
+                .iter()
+                .map(|a| self.pop_score_for(&a.artists, &a.title))
+                .collect();
+            let mut idxs: Vec<usize> = (0..albs.len()).collect();
+            idxs.sort_by(|&i, &j| {
+                let cmp = match (scores[i], scores[j]) {
+                    (Some(x), Some(y)) => if asc { x.total_cmp(&y) } else { y.total_cmp(&x) },
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                };
+                cmp.then_with(|| albs[i].title.to_lowercase().cmp(&albs[j].title.to_lowercase()))
+            });
+            self.rows = idxs.into_iter().map(|i| RowItem::Album(albs[i].clone())).collect();
+            return;
+        }
+        let tracks: Vec<Track> = self
+            .rows
+            .iter()
+            .filter_map(|r| if let RowItem::Track(t) = r { Some(t.clone()) } else { None })
+            .collect();
+        if !tracks.is_empty() {
+            let has_back = matches!(self.rows.first(), Some(RowItem::Back));
+            let scores: Vec<Option<f64>> = tracks
+                .iter()
+                .map(|t| self.pop_score_for(&t.artists, &t.title))
+                .collect();
+            let mut idxs: Vec<usize> = (0..tracks.len()).collect();
+            idxs.sort_by(|&i, &j| {
+                let cmp = match (scores[i], scores[j]) {
+                    (Some(x), Some(y)) => if asc { x.total_cmp(&y) } else { y.total_cmp(&x) },
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                };
+                cmp.then_with(|| tracks[i].title.to_lowercase().cmp(&tracks[j].title.to_lowercase()))
+            });
+            let tracks: Vec<Track> = idxs.into_iter().map(|i| tracks[i].clone()).collect();
+            let title = self.title.clone();
+            self.set_tracks_rows(&title, tracks, has_back);
+        }
+    }
+
+    fn spawn_yt_popularity_sync(&mut self) {
+        let now = popularity::now_epoch_secs();
+        let ttl = self.cfg.popularity.cache_ttl_hours;
+        let mut to_fetch: Vec<popularity::TrackQuery> = Vec::new();
+        for r in &self.rows {
+            if to_fetch.len() >= 100 {
+                break;
+            }
+            match r {
+                RowItem::Track(t) => {
+                    let k = popularity::cache_key(&t.artists, &t.title);
+                    let fresh = self
+                        .pop_cache
+                        .get(&k)
+                        .map(|e| !e.is_expired(now, ttl))
+                        .unwrap_or(false);
+                    if !fresh && !to_fetch.iter().any(|eq| eq.key == k) {
+                        to_fetch.push(popularity::TrackQuery {
+                            key: k,
+                            artist: t.artists.clone(),
+                            title: t.title.clone(),
+                            duration_secs: t.duration,
+                            mbid: None,
+                        });
+                    }
+                }
+                RowItem::Album(a) => {
+                    let k = popularity::cache_key(&a.artists, &a.title);
+                    let fresh = self
+                        .pop_cache
+                        .get(&k)
+                        .map(|e| !e.is_expired(now, ttl))
+                        .unwrap_or(false);
+                    if !fresh && !to_fetch.iter().any(|eq| eq.key == k) {
+                        to_fetch.push(popularity::TrackQuery {
+                            key: k,
+                            artist: a.artists.clone(),
+                            title: a.title.clone(),
+                            duration_secs: 0.0,
+                            mbid: None,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        if to_fetch.is_empty() {
+            return;
+        }
+        let n = to_fetch.len();
+        self.status_msg = format!("Syncing multi-source popularity ({n} uncached/expired)…");
+        let tx = self.tx.clone();
+        let pop_cfg = self.cfg.popularity.clone();
+        std::thread::spawn(move || {
+            let chunk_size = (to_fetch.len() + 3) / 4;
+            let mut handles = Vec::new();
+            for chunk in to_fetch.chunks(chunk_size.max(1)) {
+                let c = chunk.to_vec();
+                let tx_c = tx.clone();
+                let cfg_c = pop_cfg.clone();
+                handles.push(std::thread::spawn(move || {
+                    let mut fetched = Vec::new();
+                    for q in c {
+                        let entry = popularity::fetch_all_providers(&q, &cfg_c);
+                        fetched.push((q.key, entry));
+                    }
+                    if !fetched.is_empty() {
+                        let _ = tx_c.send(BgMsg::MultiPopularity {
+                            query: String::new(),
+                            entries: fetched,
+                        });
+                    }
+                }));
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+    }
+}
+
+fn format_sort_status(mode: &str) -> String {
+    format!("Sort: {}", sort_label(mode))
+}
+
+#[cfg(test)]
+mod sort_indicator_tests {
+    use super::*;
+
+    #[test]
+    fn sort_status_matches_top_pill_label() {
+        for mode in [
+            "newest",
+            "oldest",
+            "popularity",
+            "popularity_asc",
+            "relevance",
+            "title_asc",
+        ] {
+            assert_eq!(format_sort_status(mode), format!("Sort: {}", sort_label(mode)));
+        }
+    }
+}
+
+fn yt_cache_key(artist: &str, title: &str) -> String {
+    format!("{} — {}", artist.trim().to_lowercase(), title.trim().to_lowercase())
+}
+
+fn fmt_views(v: u64) -> String {
+    if v >= 1_000_000_000 {
+        format!("{:.1}B", v as f64 / 1_000_000_000.0)
+    } else if v >= 1_000_000 {
+        if v >= 100_000_000 {
+            format!("{}M", v / 1_000_000)
+        } else {
+            format!("{:.1}M", v as f64 / 1_000_000.0)
+        }
+    } else if v >= 1_000 {
+        if v >= 100_000 {
+            format!("{}K", v / 1_000)
+        } else {
+            format!("{:.1}K", v as f64 / 1_000.0)
+        }
+    } else {
+        format!("{v}")
+    }
+}
+
+/// Deduplicate tracks by normalized (artist, title), keeping favorite > local > longer duration.
+fn dedupe_tracks(tracks: Vec<Track>) -> Vec<Track> {
+    let mut best: HashMap<String, (usize, Track)> = HashMap::new();
+    for (idx, t) in tracks.into_iter().enumerate() {
+        let key = yt_cache_key(&t.artists, &t.title);
+        let replace = match best.get(&key) {
+            None => true,
+            Some((_, prev)) => {
+                let score = |x: &Track| (x.is_favorite as u8, x.duration.round() as i64);
+                score(&t) > score(prev)
+            }
+        };
+        if replace {
+            let order = best.get(&key).map(|(i, _)| *i).unwrap_or(idx);
+            best.insert(key, (order, t));
+        }
+    }
+    let mut out: Vec<(usize, Track)> = best.into_values().collect();
+    out.sort_by_key(|(i, _)| *i);
+    out.into_iter().map(|(_, t)| t).collect()
+}
+
+fn yt_cache_path() -> std::path::PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    std::path::PathBuf::from(home).join(".cache/sw-tui/yt_popularity.json")
+}
+
+fn load_yt_popularity() -> HashMap<String, u64> {
+    let p = yt_cache_path();
+    let Ok(txt) = std::fs::read_to_string(p) else {
+        return HashMap::new();
+    };
+    serde_json::from_str(&txt).unwrap_or_default()
+}
+
+fn save_yt_popularity(map: &HashMap<String, u64>) {
+    let p = yt_cache_path();
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string(map) {
+        let _ = std::fs::write(p, json);
+    }
+}
+
+fn fetch_yt_views(artist: &str, title: &str) -> Option<u64> {
+    let query = format!("ytsearch1:{artist} {title}");
+    let out = std::process::Command::new("yt-dlp")
+        .args([
+            &query,
+            "--flat-playlist",
+            "--print",
+            "%(view_count)s",
+            "--no-warnings",
+            "--quiet",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout);
+    s.lines().next()?.trim().parse::<u64>().ok()
 }

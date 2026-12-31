@@ -575,8 +575,8 @@ impl InlineClip {
         let child_c = Arc::clone(&child_slot);
 
         thread::spawn(move || {
-            let w = width.clamp(120, 480);
-            let h = height.clamp(80, 320);
+            let w = width.clamp(120, 1920);
+            let h = height.clamp(80, 1080);
             let Ok(mut child) = Command::new("ffmpeg")
                 .args([
                     "-nostdin",

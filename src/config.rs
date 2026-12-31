@@ -50,6 +50,10 @@ fn default_local_dir() -> String {
     "~/Music".to_string()
 }
 
+fn default_views_column() -> String {
+    "auto".to_string()
+}
+
 fn default_sort() -> String {
     "newest".to_string()
 }
@@ -96,6 +100,12 @@ pub struct AppConfig {
     pub refresh_token: String,
     #[serde(default = "default_sort")]
     pub sort_mode: String,
+    #[serde(default)]
+    pub sort_modes: std::collections::HashMap<String, String>,
+    #[serde(default = "default_views_column")]
+    pub views_column: String,
+    #[serde(default)]
+    pub popularity: crate::popularity::PopularityConfig,
     #[serde(default = "default_vol")]
     pub volume: i64,
     #[serde(default)]
@@ -126,6 +136,9 @@ impl Default for AppConfig {
             access_token: String::new(),
             refresh_token: String::new(),
             sort_mode: default_sort(),
+            sort_modes: std::collections::HashMap::new(),
+            views_column: default_views_column(),
+            popularity: crate::popularity::PopularityConfig::default(),
             volume: default_vol(),
             shuffle: false,
             repeat: default_repeat(),

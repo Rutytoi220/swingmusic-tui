@@ -301,35 +301,111 @@ impl ApiClient {
     }
 
     pub fn fetch_lyrics_synced(&self, track: &Track) -> Result<(bool, Vec<(u64, String)>), String> {
-        let v = self.post_json(
+        let server_res = self.post_json(
             "/lyrics",
             serde_json::json!({
                 "trackhash": track.trackhash,
                 "filepath": track.filepath,
             }),
             8,
-        )?;
-        let synced = v.get("synced").and_then(|x| x.as_bool()).unwrap_or(false);
-        let lyrics = v
-            .get("lyrics")
-            .ok_or_else(|| "No lyrics found".to_string())?;
-        if let Some(s) = lyrics.as_str() {
-            return Ok((false, s.lines().map(|l| (0, l.to_string())).collect()));
+        );
+        if let Ok(v) = server_res {
+            let synced = v.get("synced").and_then(|x| x.as_bool()).unwrap_or(false);
+            if let Some(lyrics) = v.get("lyrics") {
+                if let Some(s) = lyrics.as_str() {
+                    let lines: Vec<(u64, String)> =
+                        s.lines().map(|l| (0, l.to_string())).collect();
+                    if !lines.is_empty() {
+                        return Ok((false, lines));
+                    }
+                } else if let Some(arr) = lyrics.as_array() {
+                    let lines: Vec<(u64, String)> = arr
+                        .iter()
+                        .filter_map(|item| {
+                            let text = item.get("text").and_then(|t| t.as_str())?.to_string();
+                            let ts = item
+                                .get("time")
+                                .and_then(|t| t.as_f64())
+                                .unwrap_or(0.0) as u64;
+                            Some((ts, text))
+                        })
+                        .collect();
+                    if !lines.is_empty() {
+                        return Ok((synced, lines));
+                    }
+                }
+            }
         }
-        if let Some(arr) = lyrics.as_array() {
-            let lines: Vec<(u64, String)> = arr
-                .iter()
-                .filter_map(|item| {
-                    let text = item.get("text").and_then(|t| t.as_str())?.to_string();
-                    let ts = item
-                        .get("time")
-                        .and_then(|t| t.as_f64())
-                        .unwrap_or(0.0) as u64;
-                    Some((ts, text))
-                })
-                .collect();
-            return Ok((synced, lines));
+        // Fallback: native lyrsync-style LRCLIB lookup (exact /api/get + /api/search)
+        self.fetch_lyrics_lrclib(track)
+    }
+
+    /// Native LRCLIB lookup matching lyrsync's exact normalization & fallback strategy.
+    fn fetch_lyrics_lrclib(&self, track: &Track) -> Result<(bool, Vec<(u64, String)>), String> {
+        let artist = primary_artist(&track.artists);
+        let title = normalize_lyrics_title(&track.title);
+        let album = track.album.trim();
+        let dur = track.duration.round() as i64;
+
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(8))
+            .build();
+        let ua = "sw-tui-lyrsync/0.1 (https://github.com/Rutytoi220/swingmusic-tui)";
+
+        // 1. Exact lookup: /api/get
+        let mut get_url = format!(
+            "https://lrclib.net/api/get?artist_name={}&track_name={}",
+            url_encode(&artist),
+            url_encode(&title)
+        );
+        if !album.is_empty() {
+            get_url.push_str(&format!("&album_name={}", url_encode(album)));
         }
+        if dur > 0 {
+            get_url.push_str(&format!("&duration={dur}"));
+        }
+        if let Ok(resp) = agent.get(&get_url).set("User-Agent", ua).call() {
+            if let Ok(v) = resp.into_json::<Value>() {
+                if let Some(parsed) = parse_lrclib_entry(&v) {
+                    return Ok(parsed);
+                }
+            }
+        }
+
+        // 2. Fallback: /api/search (prefer synced lyrics + closest duration)
+        let search_url = format!(
+            "https://lrclib.net/api/search?artist_name={}&track_name={}",
+            url_encode(&artist),
+            url_encode(&title)
+        );
+        if let Ok(resp) = agent.get(&search_url).set("User-Agent", ua).call() {
+            if let Ok(arr) = resp.into_json::<Vec<Value>>() {
+                let mut best: Option<(i64, (bool, Vec<(u64, String)>))> = None;
+                for item in arr {
+                    let Some((synced, lines)) = parse_lrclib_entry(&item) else {
+                        continue;
+                    };
+                    let item_dur = item
+                        .get("duration")
+                        .and_then(|d| d.as_f64())
+                        .unwrap_or(0.0)
+                        .round() as i64;
+                    let dur_diff = if dur > 0 && item_dur > 0 {
+                        (dur - item_dur).abs()
+                    } else {
+                        0
+                    };
+                    let score = (if synced { 1000 } else { 0 }) - dur_diff.min(500);
+                    if best.as_ref().map(|(bs, _)| score > *bs).unwrap_or(true) {
+                        best = Some((score, (synced, lines)));
+                    }
+                }
+                if let Some((_, parsed)) = best {
+                    return Ok(parsed);
+                }
+            }
+        }
+
         Err("No lyrics found".to_string())
     }
 
@@ -541,4 +617,110 @@ fn parse_playlist(v: &Value) -> Playlist {
         count: v.get("count").and_then(|x| x.as_i64()).unwrap_or(0),
         duration: v.get("duration").and_then(|x| x.as_f64()).unwrap_or(0.0),
     }
+}
+
+fn primary_artist(artist: &str) -> String {
+    let mut best = artist.trim();
+    for sep in ["/", ";", ",", "&", " feat. ", " ft. ", " feat ", " ft "] {
+        if let Some((head, _)) = best.split_once(sep) {
+            let h = head.trim();
+            if !h.is_empty() {
+                best = h;
+            }
+        }
+    }
+    best.to_string()
+}
+
+fn normalize_lyrics_title(title: &str) -> String {
+    let mut s = title.trim().to_string();
+    while let Some(pos) = s.rfind('(') {
+        if s.ends_with(')') && pos > 0 {
+            let inner = s[pos + 1..s.len() - 1].to_lowercase();
+            let is_noise = [
+                "feat", "ft.", "remaster", "official", "audio", "video",
+                "lyric", "edit", "deluxe", "explicit", "clean", "live", "version",
+            ]
+            .iter()
+            .any(|k| inner.contains(k));
+            if is_noise {
+                s = s[..pos].trim().to_string();
+                continue;
+            }
+        }
+        break;
+    }
+    s
+}
+
+fn url_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push_str("%20"),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn parse_lrclib_entry(v: &Value) -> Option<(bool, Vec<(u64, String)>)> {
+    if let Some(synced) = v.get("syncedLyrics").and_then(|x| x.as_str()) {
+        let lines = parse_lrc_lines(synced);
+        if !lines.is_empty() {
+            return Some((true, lines));
+        }
+    }
+    if let Some(plain) = v.get("plainLyrics").and_then(|x| x.as_str()) {
+        let lines: Vec<(u64, String)> = plain
+            .lines()
+            .map(|l| (0u64, l.to_string()))
+            .filter(|(_, l)| !l.trim().is_empty())
+            .collect();
+        if !lines.is_empty() {
+            return Some((false, lines));
+        }
+    }
+    None
+}
+
+fn parse_lrc_lines(text: &str) -> Vec<(u64, String)> {
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if !line.starts_with('[') {
+            continue;
+        }
+        let Some(end) = line.find(']') else {
+            continue;
+        };
+        let tag = &line[1..end];
+        let body = line[end + 1..].trim();
+        let Some((mm_s, rest)) = tag.split_once(':') else {
+            continue;
+        };
+        let Ok(mm) = mm_s.parse::<u64>() else {
+            continue;
+        };
+        let (ss_s, frac_s) = match rest.split_once('.') {
+            Some((a, b)) => (a, b),
+            None => (rest, "0"),
+        };
+        let Ok(ss) = ss_s.parse::<u64>() else {
+            continue;
+        };
+        let ms_frac = match frac_s.len() {
+            0 => 0,
+            1 => frac_s.parse::<u64>().unwrap_or(0) * 100,
+            2 => frac_s.parse::<u64>().unwrap_or(0) * 10,
+            _ => frac_s[..3].parse::<u64>().unwrap_or(0),
+        };
+        let ts_ms = (mm * 60 + ss) * 1000 + ms_frac;
+        out.push((ts_ms, body.to_string()));
+    }
+    out.sort_by_key(|(ts, _)| *ts);
+    out
 }
